@@ -5,6 +5,9 @@ const PROGRAM_KEY = 'liftlog.program.v1';
 const LOGS_KEY = 'liftlog.logs.v1';
 const PREFS_KEY = 'liftlog.prefs.v1';
 const KEY_KEY = 'liftlog.key.v1';
+const PREMIGRATION_KEY = 'liftlog.backup.premigration.v1';
+const IMPORT_BACKUP_KEY = 'liftlog.backup.before-import.v1';
+const TRANSFER_DISMISS_KEY = 'liftlog.transfer.dismissed';
 const FETCH_ERROR = 'The program could not be downloaded. Connect once, then open your link again.';
 const KEY_ERROR = "This link didn't unlock the program.";
 
@@ -19,12 +22,14 @@ const state = {
   draft: '',
   ready: false,
   sheet: null,
-  timer: null,
+  transferNote: '',
+  transferSummary: '',
+  showTransferBox: false,
+  transferDraft: '',
 };
 let shownRoute = '';
-let timerHandle = 0;
-let wakeLock = null;
 let lastFocused = '';
+let bootedAt = 0;
 
 function readStored(key) {
   try {
@@ -43,7 +48,37 @@ function persist() {
   state.error = state.error === 'Could not save on this phone (storage is blocked or full).' ? '' : state.error;
 }
 
+/** One raw copy of whatever was already stored, written once, never replaced. */
+function ensurePremigrationBackup() {
+  try {
+    if (localStorage.getItem(PREMIGRATION_KEY)) return;
+    const logs = localStorage.getItem(LOGS_KEY);
+    const program = localStorage.getItem(PROGRAM_KEY);
+    if (logs == null && program == null) return;
+    localStorage.setItem(PREMIGRATION_KEY, JSON.stringify({
+      writtenAt: new Date().toISOString(),
+      reason: 'before-v3',
+      program,
+      logs,
+      prefs: localStorage.getItem(PREFS_KEY),
+    }));
+  } catch {
+    /* a failed safety copy must not block loading the existing logs */
+  }
+}
+
+function snapshotBeforeImport() {
+  const payload = JSON.stringify({
+    writtenAt: new Date().toISOString(),
+    program: localStorage.getItem(PROGRAM_KEY),
+    logs: localStorage.getItem(LOGS_KEY),
+    prefs: localStorage.getItem(PREFS_KEY),
+  });
+  localStorage.setItem(IMPORT_BACKUP_KEY, payload);
+}
+
 function loadStored() {
+  ensurePremigrationBackup();
   const program = readStored(PROGRAM_KEY);
   const logs = readStored(LOGS_KEY);
   const prefs = readStored(PREFS_KEY);
@@ -88,6 +123,7 @@ function currentRoute() {
   if (parts[0] === 'day') return { name: 'day', week: Number(parts[1]), day: Number(parts[2]) };
   if (parts[0] === 'program') return { name: 'program' };
   if (parts[0] === 'settings') return { name: 'settings' };
+  if (parts[0] === 'transfer') return { name: 'transfer' };
   if (parts[0] === 'glossary') return { name: 'glossary' };
   if (parts[0] === 'deload') return { name: 'deload' };
   return { name: 'train' };
@@ -275,17 +311,25 @@ function loggedExercise(entry, exercise) {
   return state.logs.sessions[model.sessionId(entry)]?.exercises?.[model.normalizeName(exercise.name)] || null;
 }
 
+function previousFor(entry, performed) {
+  const list = entries();
+  const workout = model.entryWorkout(entry);
+  const same = model.findPrevious(state.logs, entry, performed, { workout, entries: list });
+  if (same) return { previous: same, fallback: false };
+  const other = model.findPrevious(state.logs, entry, performed, { entries: list });
+  return { previous: other, fallback: Boolean(other) };
+}
+
 function exerciseCard(entry, exercise) {
   const info = model.classifyExercise(exercise);
-  if (model.annotateLoggedExercise(state.logs, entry, exercise.name, info)) {
-    try { persist(); } catch { /* shown on the next save */ }
-  }
+  model.annotateLoggedExercise(state.logs, entry, exercise.name, info);
   const programmed = exercise.name;
   const record = loggedExercise(entry, exercise);
   const performed = record?.name || programmed;
   const logged = record?.sets || [];
   const count = model.visibleSetCount(exercise, logged.length);
-  const previous = model.findPrevious(state.logs, entry, performed);
+  const found = previousFor(entry, performed);
+  const previous = found.previous;
   const reps = model.repsArray(exercise);
   const tempo = model.cleanText(exercise.tempo);
   const rest = model.cleanText(exercise.rest);
@@ -321,10 +365,18 @@ function exerciseCard(entry, exercise) {
   if (reps.length) card.append(h('ul', { class: 'prescription reps' }, reps.map((line) => h('li', {}, line))));
   if (info.text) card.append(h('p', { class: 'notes' }, info.text));
   const banner = previous
-    ? h('p', { class: 'last-time', 'data-testid': 'last-time', 'data-date': previous.date }, `Last time · ${model.formatDisplayDate(previous.date)}`)
-    : h('p', { class: 'last-time empty', 'data-testid': 'last-time' }, 'No previous log');
+    ? h('p', {
+      class: 'last-time',
+      'data-testid': 'last-time',
+      'data-date': previous.date,
+      'data-fallback': found.fallback ? 'true' : 'false',
+      'data-workout': previous.workout || '',
+    }, found.fallback
+      ? `Other workout · ${previous.workout || 'another day'} · ${model.formatDisplayDate(previous.date)}`
+      : `Last time · ${model.formatDisplayDate(previous.date)}`)
+    : h('p', { class: 'last-time empty', 'data-testid': 'last-time', 'data-fallback': 'false' }, 'No previous log');
   card.append(banner);
-  if (previous?.sets?.some((set) => model.cleanText(set.weight) || model.cleanText(set.reps))) {
+  if (previous?.sets?.some((set) => model.cleanText(set.weight) || model.cleanText(set.reps) || (set.pauses || []).some((item) => model.cleanText(item)) || (set.drops || []).length || (set.cluster || []).length)) {
     card.append(h('button', {
       class: 'btn wide',
       type: 'button',
@@ -402,60 +454,64 @@ function exerciseCard(entry, exercise) {
   return card;
 }
 
+function logInput(entry, exercise, index, field, label, value, placeholder, part, partIndex) {
+  const props = {
+    type: 'text',
+    autocomplete: 'off',
+    autocapitalize: 'off',
+    autocorrect: 'off',
+    spellcheck: 'false',
+    'aria-label': label,
+    placeholder: placeholder || false,
+    'data-field': field,
+    'data-index': index,
+    'data-name': exercise.name,
+    'data-week': entry.week,
+    'data-day': entry.day,
+  };
+  if (part) {
+    props['data-part'] = part;
+    props['data-part-index'] = partIndex;
+  }
+  const input = h('input', props);
+  input.value = value || '';
+  return input;
+}
+
 function setBlock(entry, exercise, index, loggedSet = { weight: '', reps: '' }, prevSet, info) {
   const name = model.displayName(exercise.name);
   const unit = state.prefs.unit;
+  const line = model.setLine(exercise, index);
   const label = model.repForSet(exercise, index);
-  const performedText = prevSet ? model.formatPerformed(prevSet, unit) : '';
-  const weight = h('input', {
-    inputmode: 'decimal',
-    autocomplete: 'off',
-    autocorrect: 'off',
-    spellcheck: 'false',
-    'aria-label': `Weight in ${unit === 'kg' ? 'kilograms' : 'pounds'}, set ${index + 1}, ${name}`,
-    placeholder: model.displayWeight(prevSet, unit),
-    'data-field': 'weight',
-    'data-index': index,
-    'data-name': exercise.name,
-    'data-week': entry.week,
-    'data-day': entry.day,
-  });
-  weight.value = model.displayWeight(loggedSet, unit);
-  const repsInput = h('input', {
-    inputmode: 'numeric',
-    autocomplete: 'off',
-    autocorrect: 'off',
-    spellcheck: 'false',
-    'aria-label': `Reps, set ${index + 1}, ${name}`,
-    placeholder: model.cleanText(prevSet?.reps),
-    'data-field': 'reps',
-    'data-index': index,
-    'data-name': exercise.name,
-    'data-week': entry.week,
-    'data-day': entry.day,
-  });
-  repsInput.value = loggedSet?.reps || '';
+  const split = model.clusterSplit(line);
+  const dropCount = Math.max(model.dropExtraCount(line), (loggedSet.drops || []).length);
+  const pausePreset = model.isRestPauseLine(line);
+  const pauseCount = Math.max(pausePreset ? 1 : 0, (loggedSet.pauses || []).length);
+  const clusterCount = Math.max(split?.count || 0, (loggedSet.cluster || []).length);
   const step = model.weightStep(unit);
+  const performedText = prevSet ? model.formatPerformed(prevSet, unit) : '';
   const kids = [
     h('div', { class: 'set-label' }, [
       h('span', {}, info.dropSetIndex === index ? `Set ${index + 1} · Drop` : `Set ${index + 1}`),
-      label ? h('span', { class: 'rep-label' }, label) : null,
+      label && !split ? h('span', { class: 'rep-label' }, label) : null,
     ]),
-    h('p', { class: 'prev', 'data-testid': 'prev-set' }, [
+  ];
+  if (!clusterCount || performedText) {
+    kids.push(h('p', { class: 'prev', 'data-testid': 'prev-set' }, [
       h('span', {}, 'Last '),
       h('strong', {}, performedText || '—'),
-    ]),
-    h('div', { class: 'stepper' }, [
-      stepButton('−', 'weight', -step, index, exercise, entry, 'Decrease weight'),
-      weight,
-      h('span', { class: 'unit' }, unit),
-      stepButton('+', 'weight', step, index, exercise, entry, 'Increase weight'),
-    ]),
-    h('div', { class: 'stepper' }, [
-      stepButton('−', 'reps', -1, index, exercise, entry, 'Decrease reps'),
-      repsInput,
-      stepButton('+', 'reps', 1, index, exercise, entry, 'Increase reps'),
-      h('button', {
+    ]));
+  }
+  const pair = (field, aria, value, placeholder, part, partIndex, withRepsDone) => {
+    const input = logInput(entry, exercise, index, field, aria, value, placeholder, part, partIndex);
+    const row = [
+      stepButton('−', field, field === 'weight' ? -step : -1, index, exercise, entry, field === 'weight' ? 'Decrease weight' : 'Decrease reps', part, partIndex),
+      input,
+    ];
+    if (field === 'weight') row.push(h('span', { class: 'unit' }, unit));
+    row.push(stepButton('+', field, field === 'weight' ? step : 1, index, exercise, entry, field === 'weight' ? 'Increase weight' : 'Increase reps', part, partIndex));
+    if (withRepsDone) {
+      row.push(h('button', {
         class: 'set-done',
         type: 'button',
         'data-action': 'toggle-set',
@@ -465,32 +521,108 @@ function setBlock(entry, exercise, index, loggedSet = { weight: '', reps: '' }, 
         'data-day': entry.day,
         'aria-pressed': loggedSet?.done ? 'true' : 'false',
         'aria-label': `${loggedSet?.done ? 'Completed' : 'Mark'} set ${index + 1} done, ${name}`,
-      }, loggedSet?.done ? 'Done' : 'Done'),
-    ]),
-  ];
-  if (state.prefs.rpe) {
-    const rpe = h('input', {
-      inputmode: 'decimal',
-      autocomplete: 'off',
-      'aria-label': `RPE, set ${index + 1}, ${name}`,
-      placeholder: 'RPE',
-      'data-field': 'rpe',
+      }, 'Done'));
+    }
+    return h('div', { class: 'stepper' }, row);
+  };
+  if (clusterCount) {
+    for (let clusterIndex = 0; clusterIndex < clusterCount; clusterIndex += 1) {
+      const stored = loggedSet.cluster?.[clusterIndex];
+      const inherited = clusterIndex === 0 && !Array.isArray(loggedSet.cluster);
+      const weightValue = stored?.weight || (inherited ? (loggedSet.weight || '') : '');
+      const repsValue = stored?.reps || (inherited ? (loggedSet.reps || '') : '');
+      const previousRow = prevSet?.cluster?.[clusterIndex];
+      const previousText = previousRow ? model.formatPerformed(previousRow, unit) : '';
+      kids.push(h('div', { class: 'sub-row', 'data-testid': 'cluster-row', 'data-cluster-index': clusterIndex }, [
+        h('div', { class: 'set-label' }, [
+          h('span', {}, `Cluster ${clusterIndex + 1}`),
+          h('span', { class: 'rep-label' }, split?.reps || (previousText ? previousRow.reps : '') || ''),
+        ]),
+        previousText ? h('p', { class: 'prev', 'data-testid': 'cluster-last' }, [
+          h('span', {}, 'Last '),
+          h('strong', {}, previousText),
+        ]) : null,
+        pair('weight', `Cluster ${clusterIndex + 1} weight, set ${index + 1}, ${name}`, weightValue, model.displayWeight(previousRow, unit), 'cluster', clusterIndex, false),
+        pair('reps', `Cluster ${clusterIndex + 1} reps, set ${index + 1}, ${name}`, repsValue, model.cleanText(previousRow?.reps) || split?.reps || '', 'cluster', clusterIndex, false),
+      ]));
+    }
+    kids.push(h('button', {
+      class: 'set-done',
+      type: 'button',
+      'data-action': 'toggle-set',
       'data-index': index,
       'data-name': exercise.name,
       'data-week': entry.week,
       'data-day': entry.day,
-    });
-    rpe.value = loggedSet?.rpe || '';
+      'aria-pressed': loggedSet?.done ? 'true' : 'false',
+      'aria-label': `${loggedSet?.done ? 'Completed' : 'Mark'} set ${index + 1} done, ${name}`,
+    }, 'Done'));
+  } else {
+    kids.push(pair(
+      'weight',
+      `Weight, set ${index + 1}, ${name}`,
+      model.displayWeight(loggedSet, unit),
+      model.displayWeight(prevSet, unit),
+      '',
+      0,
+      false,
+    ));
+    kids.push(pair(
+      'reps',
+      `Reps, set ${index + 1}, ${name}`,
+      loggedSet?.reps || '',
+      model.cleanText(prevSet?.reps),
+      '',
+      0,
+      true,
+    ));
+  }
+  for (let pauseIndex = 0; pauseIndex < pauseCount; pauseIndex += 1) {
+    const value = loggedSet.pauses?.[pauseIndex] || '';
+    const previousPause = model.cleanText(prevSet?.pauses?.[pauseIndex]);
+    kids.push(h('div', { class: 'sub-row', 'data-testid': 'pause-row', 'data-pause-index': pauseIndex }, [
+      h('div', { class: 'set-label' }, [h('span', {}, pauseIndex === 0 ? 'After pause' : `After pause ${pauseIndex + 1}`)]),
+      previousPause ? h('p', { class: 'prev' }, [h('span', {}, 'Last '), h('strong', {}, previousPause)]) : null,
+      pair('reps', `After pause ${pauseIndex + 1}, set ${index + 1}, ${name}`, value, previousPause, 'pause', pauseIndex, false),
+    ]));
+  }
+  if (pausePreset || pauseCount) {
+    kids.push(h('button', {
+      class: 'btn',
+      type: 'button',
+      'data-action': 'add-pause',
+      'data-index': index,
+      'data-name': exercise.name,
+      'data-week': entry.week,
+      'data-day': entry.day,
+    }, '+ pause'));
+  }
+  for (let dropIndex = 0; dropIndex < dropCount; dropIndex += 1) {
+    const stored = loggedSet.drops?.[dropIndex] || {};
+    const previousRow = prevSet?.drops?.[dropIndex];
+    const previousText = previousRow ? model.formatPerformed(previousRow, unit) : '';
+    kids.push(h('div', { class: 'sub-row', 'data-testid': 'drop-row', 'data-drop-index': dropIndex }, [
+      h('div', { class: 'set-label' }, [h('span', {}, `Drop ${dropIndex + 1}`)]),
+      previousText ? h('p', { class: 'prev', 'data-testid': 'drop-last' }, [
+        h('span', {}, 'Last '),
+        h('strong', {}, previousText),
+      ]) : null,
+      pair('weight', `Drop ${dropIndex + 1} weight, set ${index + 1}, ${name}`, stored.weight || '', model.displayWeight(previousRow, unit), 'drop', dropIndex, false),
+      pair('reps', `Drop ${dropIndex + 1} reps, set ${index + 1}, ${name}`, stored.reps || '', model.cleanText(previousRow?.reps), 'drop', dropIndex, false),
+    ]));
+  }
+  if (state.prefs.rpe && !clusterCount) {
+    const rpe = logInput(entry, exercise, index, 'rpe', `RPE, set ${index + 1}, ${name}`, loggedSet?.rpe || '', 'RPE', '', 0);
     kids.push(h('div', { class: 'stepper' }, [
       h('span', { class: 'unit' }, 'RPE'),
       rpe,
     ]));
   }
-  return h('div', { class: 'set-block' }, kids);
+  return h('div', { class: 'set-block', 'data-set-index': index }, kids);
 }
 
-function stepButton(symbol, field, delta, index, exercise, entry, label) {
-  return h('button', {
+function stepButton(symbol, field, delta, index, exercise, entry, label, part, partIndex) {
+  const props = {
     class: 'step',
     type: 'button',
     'data-step': delta,
@@ -499,8 +631,13 @@ function stepButton(symbol, field, delta, index, exercise, entry, label) {
     'data-name': exercise.name,
     'data-week': entry.week,
     'data-day': entry.day,
-    'aria-label': `${label}, set ${index + 1}, ${model.displayName(exercise.name)}`,
-  }, symbol);
+    'aria-label': `${label}${part === 'cluster' ? `, Cluster ${Number(partIndex) + 1}` : ''}${part === 'drop' ? `, Drop ${Number(partIndex) + 1}` : ''}${part === 'pause' ? `, After pause ${Number(partIndex) + 1}` : ''}, set ${index + 1}, ${model.displayName(exercise.name)}`,
+  };
+  if (part) {
+    props['data-part'] = part;
+    props['data-part-index'] = partIndex;
+  }
+  return h('button', props, symbol);
 }
 
 function renderDay(route) {
@@ -530,7 +667,6 @@ function renderDay(route) {
   const footerNote = entry.source === 'day' ? model.cleanText(entry.record.footerNote) : '';
   const flag = model.entryFlag(entry);
   const classes = ['screen', 'with-dock'];
-  if (state.timer) classes.push('with-timer');
   const children = [
     h('header', { class: 'nav' }, [
       h('a', { class: 'nav-back', href: formatHash('/program') }, 'Program'),
@@ -597,7 +733,6 @@ function renderDay(route) {
     'data-week': entry.week,
     'data-day': entry.day,
   }, children);
-  if (state.timer) main.append(timerView());
   main.append(h('div', { class: 'dock' }, [
     h('button', {
       class: 'btn primary wide',
@@ -612,27 +747,6 @@ function renderDay(route) {
   main.append(tabbar('train'));
   if (state.sheet) main.append(sheetView(entry));
   return main;
-}
-
-function timerView() {
-  const timer = state.timer;
-  const left = timer.running ? Math.max(0, Math.ceil((timer.endsAt - Date.now()) / 1000)) : Math.ceil(timer.remaining / 1000);
-  const ratio = timer.total ? Math.max(0, Math.min(1, (timer.running ? timer.endsAt - Date.now() : timer.remaining) / (timer.total * 1000))) : 0;
-  const bar = h('span', { id: 'rest-progress' });
-  bar.style.transform = `scaleX(${ratio})`;
-  return h('section', { class: 'timer', 'data-testid': 'rest-timer', 'aria-label': 'Rest timer' }, [
-    h('div', { class: 'timer-top' }, [
-      h('p', { id: 'rest-status' }, timer.fired ? 'Rest complete' : (timer.label || 'Rest')),
-      h('p', { id: 'rest-time' }, model.formatClock(left)),
-    ]),
-    h('div', { class: 'timer-track' }, bar),
-    h('p', { id: 'rest-live', class: 'sr', 'aria-live': 'assertive' }, timer.fired ? 'Rest complete' : ''),
-    h('div', { class: 'timer-actions' }, [
-      h('button', { class: 'btn', type: 'button', 'data-action': 'timer-pause' }, timer.running ? 'Pause' : 'Resume'),
-      h('button', { class: 'btn', type: 'button', 'data-action': 'timer-add' }, '+30s'),
-      h('button', { class: 'btn', type: 'button', 'data-action': 'timer-dismiss' }, 'Dismiss'),
-    ]),
-  ]);
 }
 
 function renderGlossary() {
@@ -665,6 +779,41 @@ function renderDeload() {
   ]);
 }
 
+function logLine() {
+  const count = model.sessionCount(state.logs);
+  const latest = model.latestLogDate(state.logs);
+  const when = latest ? model.formatDisplayDate(latest) : 'no date';
+  return `Logs on this device: ${count} sessions, last on ${when}`;
+}
+
+function renderTransfer() {
+  document.title = 'Backup & transfer · Lift Log';
+  const box = h('textarea', {
+    id: 'transfer-text',
+    'data-testid': 'transfer-text',
+    'aria-label': 'Paste backup text',
+    spellcheck: 'false',
+    rows: '8',
+  });
+  box.value = state.transferDraft;
+  return h('main', { class: 'screen', 'data-screen': 'transfer' }, [
+    h('a', { class: 'nav-back', href: formatHash('/settings') }, 'Settings'),
+    h('h1', { class: 'screen-title' }, 'Backup & transfer'),
+    h('p', {}, 'Copy in Brave, then open the home-screen icon and paste. Import adds logs. It never replaces them.'),
+    h('p', { 'data-testid': 'log-count' }, logLine()),
+    errorBlock(),
+    state.transferSummary ? h('p', { class: 'alert', role: 'status', 'data-testid': 'transfer-summary' }, state.transferSummary) : null,
+    state.transferNote ? h('p', { class: 'muted', 'data-testid': 'transfer-note' }, state.transferNote) : null,
+    h('button', { class: 'btn primary wide', type: 'button', 'data-action': 'copy-backup' }, 'Copy backup'),
+    h('button', { class: 'btn wide', type: 'button', 'data-action': 'paste-backup' }, 'Paste backup'),
+    state.showTransferBox ? h('label', { class: 'field-label' }, ['Paste backup text', box]) : null,
+    state.showTransferBox ? h('button', { class: 'btn primary wide', type: 'button', 'data-action': 'apply-transfer-text' }, 'Restore pasted backup') : null,
+    h('button', { class: 'btn ghost wide', type: 'button', 'data-action': 'dismiss-transfer' }, 'Not now'),
+    h('p', { class: 'small muted' }, 'Download backup in Settings still saves a JSON file if copy does not work. Restore backup merges that file.'),
+    tabbar('settings'),
+  ]);
+}
+
 function renderSettings() {
   document.title = 'Settings · Lift Log';
   const backup = h('input', { id: 'backup-file', type: 'file', accept: 'application/json,.json', 'aria-label': 'Choose backup JSON' });
@@ -690,22 +839,9 @@ function renderSettings() {
       h('p', { class: 'small muted' }, 'Off by default, so a set stays one tap. Turn it on when you want RPE on each set.'),
     ]),
     h('section', { class: 'card stack' }, [
-      h('h2', {}, 'Rest timer'),
-      h('button', {
-        class: 'switch-row',
-        type: 'button',
-        role: 'switch',
-        'aria-checked': state.prefs.sound ? 'true' : 'false',
-        'data-action': 'toggle-sound',
-      }, [h('span', {}, 'Sound'), h('span', { class: 'switch', 'aria-hidden': 'true' })]),
-      h('button', {
-        class: 'switch-row',
-        type: 'button',
-        role: 'switch',
-        'aria-checked': state.prefs.notify ? 'true' : 'false',
-        'data-action': 'toggle-notify',
-      }, [h('span', {}, 'Background alert'), h('span', { class: 'switch', 'aria-hidden': 'true' })]),
-      h('p', { class: 'small muted' }, 'The timer plays a sound while Lift Log is on screen. iPhone doesn’t vibrate for a Home Screen web app, and it won’t reliably alert you if you leave or lock the phone.'),
+      h('h2', {}, 'Logs on this device'),
+      h('p', { 'data-testid': 'log-count' }, logLine()),
+      h('a', { class: 'btn primary wide', href: formatHash('/transfer') }, 'Backup & transfer'),
     ]),
     h('section', { class: 'card stack' }, [
       h('h2', {}, 'Export'),
@@ -716,7 +852,7 @@ function renderSettings() {
     ]),
     h('section', { class: 'card stack' }, [
       h('h2', {}, 'Restore'),
-      h('p', { class: 'small muted' }, 'A backup replaces the program and the logs stored on this phone.'),
+      h('p', { class: 'small muted' }, 'Restore backup merges into the logs on this phone. It does not replace them. Download backup still saves a JSON file.'),
       h('label', { class: 'btn wide file-btn' }, [backup, 'Restore backup']),
     ]),
     h('section', { class: 'card stack' }, [
@@ -759,13 +895,17 @@ function sheetView(entry) {
     ];
   } else if (sheet.kind === 'plates') {
     title = 'Plates per side';
-    const plan = model.platePlan(sheet.weight, state.prefs.unit);
+    const lead = model.leadingNumber(sheet.weight);
+    const plan = lead
+      ? model.platePlan(lead.value, state.prefs.unit)
+      : { empty: !model.cleanText(sheet.weight), unparsed: Boolean(model.cleanText(sheet.weight)), underBar: false, perSide: [], remainder: 0, bar: state.prefs.unit === 'kg' ? 20 : 45, unit: state.prefs.unit };
     body = [
-      h('p', { class: 'meta' }, Number.isFinite(Number(sheet.weight)) ? `${sheet.weight} ${state.prefs.unit}` : 'Enter a weight first.'),
+      h('p', { class: 'meta' }, model.cleanText(sheet.weight) ? String(sheet.weight) : 'Enter a weight first.'),
+      plan.unparsed ? h('p', {}, 'No leading number to split into plates.') : null,
       plan.empty ? h('p', {}, 'Enter a weight, then open Plates.') : null,
       plan.underBar ? h('p', {}, `Under a ${plan.bar} ${plan.unit} bar.`) : null,
-      !plan.empty && !plan.underBar ? h('p', {}, `${plan.bar} ${plan.unit} bar`) : null,
-      !plan.empty && !plan.underBar ? h('div', { class: 'plates' }, plan.perSide.length
+      lead && !plan.underBar ? h('p', {}, `${plan.bar} ${plan.unit} bar`) : null,
+      lead && !plan.underBar ? h('div', { class: 'plates' }, plan.perSide.length
         ? plan.perSide.map((plate) => h('span', { class: 'plate' }, String(plate)))
         : [h('span', {}, 'Bar only')]) : null,
       plan.remainder ? h('p', {}, `${plan.remainder} ${plan.unit} left over per side.`) : null,
@@ -845,7 +985,8 @@ function render() {
   lastFocused = routeKey;
   let view;
   try {
-    if (!state.program && route.name !== 'settings') view = renderEmpty();
+    if (!state.program && route.name !== 'settings' && route.name !== 'transfer') view = renderEmpty();
+    else if (route.name === 'transfer') view = renderTransfer();
     else if (route.name === 'train') {
       if (state.program) {
         const next = model.nextUp(entries(), state.logs);
@@ -887,22 +1028,31 @@ function entryFrom(node) {
 function onSetEdit(input, value) {
   const entry = entryFrom(input);
   if (!entry) return;
-  model.setLoggedSet(
-    state.logs,
-    entry,
-    input.dataset.name,
-    Number(input.dataset.index),
-    input.dataset.field,
-    value,
-    Date.now(),
-    state.prefs.unit,
-  );
-  const sanitized = input.dataset.field === 'weight'
-    ? model.sanitizeWeight(value)
-    : input.dataset.field === 'reps'
-      ? model.sanitizeReps(value)
-      : model.sanitizeRpe(value);
-  if (input.value !== sanitized) input.value = sanitized;
+  if (input.dataset.part) {
+    model.setLoggedPart(
+      state.logs,
+      entry,
+      input.dataset.name,
+      Number(input.dataset.index),
+      input.dataset.part,
+      Number(input.dataset.partIndex),
+      input.dataset.field,
+      value,
+      Date.now(),
+      state.prefs.unit,
+    );
+  } else {
+    model.setLoggedSet(
+      state.logs,
+      entry,
+      input.dataset.name,
+      Number(input.dataset.index),
+      input.dataset.field,
+      value,
+      Date.now(),
+      state.prefs.unit,
+    );
+  }
   remember();
 }
 
@@ -910,100 +1060,9 @@ function weightForPlates(entry, programmed, performed) {
   const sets = loggedExercise(entry, { name: programmed })?.sets || [];
   const filled = sets.find((set) => model.cleanText(set.weight));
   if (filled) return model.displayWeight(filled, state.prefs.unit);
-  const previous = model.findPrevious(state.logs, entry, performed || programmed);
+  const previous = previousFor(entry, performed || programmed).previous;
   const prev = previous?.sets?.find((set) => model.cleanText(set.weight));
   return prev ? model.displayWeight(prev, state.prefs.unit) : '';
-}
-
-function startTimer(exercise, setIndex) {
-  const timing = model.restAfterSet(exercise, setIndex);
-  if (!timing?.seconds) return;
-  state.timer = {
-    endsAt: Date.now() + timing.seconds * 1000,
-    total: timing.seconds,
-    remaining: timing.seconds * 1000,
-    running: true,
-    fired: false,
-    label: timing.label || 'Rest',
-  };
-  try { sessionStorage.setItem('liftlog.timer', JSON.stringify(state.timer)); } catch { /* ignore */ }
-  requestWake();
-  ensureTimerLoop();
-}
-
-function ensureTimerLoop() {
-  if (timerHandle) return;
-  timerHandle = window.setInterval(tickTimer, 250);
-}
-
-function tickTimer() {
-  const timer = state.timer;
-  if (!timer || !timer.running) return;
-  const leftMs = timer.endsAt - Date.now();
-  const left = Math.max(0, Math.ceil(leftMs / 1000));
-  const time = document.getElementById('rest-time');
-  if (time) time.textContent = model.formatClock(left);
-  const bar = document.getElementById('rest-progress');
-  if (bar && timer.total) bar.style.transform = `scaleX(${Math.max(0, Math.min(1, leftMs / (timer.total * 1000)))})`;
-  if (left <= 0 && !timer.fired) {
-    timer.fired = true;
-    timer.running = false;
-    try { sessionStorage.setItem('liftlog.timer', JSON.stringify(timer)); } catch { /* ignore */ }
-    releaseWake();
-    const status = document.getElementById('rest-status');
-    if (status) status.textContent = 'Rest complete';
-    const live = document.getElementById('rest-live');
-    if (live) live.textContent = 'Rest complete';
-    chime();
-  }
-}
-
-function chime() {
-  if (state.prefs.sound) {
-    try {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (Ctx) {
-        const ctx = new Ctx();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.frequency.value = 880;
-        gain.gain.setValueAtTime(0.0001, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.05, ctx.currentTime + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.28);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.3);
-        osc.onended = () => ctx.close();
-      }
-    } catch { /* sound is optional */ }
-  }
-  try { navigator.vibrate?.([180, 80, 180]); } catch { /* iOS does not vibrate */ }
-  if (state.prefs.notify && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    navigator.serviceWorker?.ready.then((reg) => {
-      reg.showNotification('Rest complete', { body: 'Next set.', tag: 'liftlog-rest' }).catch(() => {});
-    }).catch(() => {});
-  }
-}
-
-async function requestWake() {
-  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* not available */ }
-}
-
-function releaseWake() {
-  wakeLock?.release?.().catch(() => {});
-  wakeLock = null;
-}
-
-function restoreTimer() {
-  try {
-    const raw = sessionStorage.getItem('liftlog.timer');
-    if (!raw) return;
-    const timer = JSON.parse(raw);
-    if (!timer || typeof timer.endsAt !== 'number') return;
-    if (timer.running && timer.endsAt <= Date.now()) return;
-    state.timer = timer;
-    if (timer.running) requestWake();
-  } catch { /* ignore a bad timer blob */ }
 }
 
 async function readTextFile(file) {
@@ -1174,6 +1233,10 @@ app.addEventListener('input', (event) => {
     state.draft = target.value;
     return;
   }
+  if (target.id === 'transfer-text') {
+    state.transferDraft = target.value;
+    return;
+  }
   if (target.dataset.field === 'weight' || target.dataset.field === 'reps' || target.dataset.field === 'rpe') {
     onSetEdit(target, target.value);
   }
@@ -1216,15 +1279,7 @@ app.addEventListener('change', async (event) => {
       render();
       return;
     }
-    if (!window.confirm('Restore this backup? It replaces the program and logs on this phone.')) return;
-    state.program = parsed.program;
-    state.logs = model.migrateLogs(parsed.logs);
-    if (parsed.prefs?.unit === 'lb' || parsed.prefs?.unit === 'kg') state.prefs.unit = parsed.prefs.unit;
-    state.error = '';
-    state.unlockError = '';
-    try { persist(); }
-    catch { state.error = 'Could not save on this phone (storage is blocked or full).'; }
-    go('/');
+    applyImportedBackup(parsed);
     return;
   }
   if (target.dataset.field === 'date') {
@@ -1249,7 +1304,9 @@ app.addEventListener('click', async (event) => {
     const candidates = app.querySelectorAll(
       `input[data-field="${field}"][data-index="${step.dataset.index}"][data-week="${step.dataset.week}"][data-day="${step.dataset.day}"]`,
     );
-    const input = [...candidates].find((item) => item.dataset.name === step.dataset.name);
+    const input = [...candidates].find((item) => item.dataset.name === step.dataset.name
+      && (item.dataset.part || '') === (step.dataset.part || '')
+      && String(item.dataset.partIndex || '') === String(step.dataset.partIndex || ''));
     if (!input) return;
     const next = field === 'weight'
       ? model.stepWeight(input.value, Number(step.dataset.step), input.placeholder)
@@ -1278,23 +1335,10 @@ app.addEventListener('click', async (event) => {
     render();
     return;
   }
-  if (name === 'toggle-sound') {
-    state.prefs.sound = !state.prefs.sound;
-    remember();
-    render();
-    return;
-  }
-  if (name === 'toggle-notify') {
-    if (!state.prefs.notify) {
-      if (typeof Notification === 'undefined' || !navigator.serviceWorker) {
-        state.error = 'Background alerts are not available on this iPhone. The timer still rings while Lift Log is open.';
-        render();
-        return;
-      }
-      const result = await Notification.requestPermission();
-      state.prefs.notify = result === 'granted';
-      state.error = result === 'granted' ? '' : 'Notifications stay off. The timer still rings while Lift Log is open.';
-    } else state.prefs.notify = false;
+  if (name === 'add-pause') {
+    const entry = entryFrom(action);
+    if (!entry) return;
+    model.addPauseBox(state.logs, entry, action.dataset.name, Number(action.dataset.index));
     remember();
     render();
     return;
@@ -1319,7 +1363,7 @@ app.addEventListener('click', async (event) => {
     const current = record?.sets?.[index];
     const done = !current?.done;
     if (done && !model.cleanText(current?.weight) && !model.cleanText(current?.reps)) {
-      const previous = model.findPrevious(state.logs, entry, record?.name || exercise.name);
+      const previous = previousFor(entry, record?.name || exercise.name).previous;
       const prevSet = previous?.sets?.[index];
       if (prevSet) {
         if (model.cleanText(prevSet.weight)) {
@@ -1329,7 +1373,6 @@ app.addEventListener('click', async (event) => {
       }
     }
     model.setSetDone(state.logs, entry, exercise.name, index, done);
-    if (done) startTimer(exercise, index);
     remember();
     render();
     return;
@@ -1337,7 +1380,7 @@ app.addEventListener('click', async (event) => {
   if (name === 'same') {
     const entry = entryFrom(action);
     if (!entry) return;
-    const previous = model.findPrevious(state.logs, entry, action.dataset.performed || action.dataset.name);
+    const previous = previousFor(entry, action.dataset.performed || action.dataset.name).previous;
     model.applySame(state.logs, entry, action.dataset.name, previous, state.prefs.unit);
     if (action.dataset.performed && model.normalizeName(action.dataset.performed) !== model.normalizeName(action.dataset.name)) {
       model.setPerformedName(state.logs, entry, action.dataset.name, action.dataset.performed);
@@ -1400,39 +1443,22 @@ app.addEventListener('click', async (event) => {
     render();
     return;
   }
-  if (name === 'timer-pause' && state.timer) {
-    if (state.timer.running) {
-      state.timer.remaining = Math.max(0, state.timer.endsAt - Date.now());
-      state.timer.running = false;
-      releaseWake();
-    } else if (!state.timer.fired) {
-      state.timer.endsAt = Date.now() + state.timer.remaining;
-      state.timer.running = true;
-      requestWake();
-    }
-    try { sessionStorage.setItem('liftlog.timer', JSON.stringify(state.timer)); } catch { /* ignore */ }
-    render();
+  if (name === 'copy-backup') {
+    await copyBackup();
     return;
   }
-  if (name === 'timer-add' && state.timer) {
-    state.timer.total += 30;
-    state.timer.fired = false;
-    if (state.timer.running) state.timer.endsAt += 30000;
-    else {
-      state.timer.remaining += 30000;
-      state.timer.endsAt = Date.now() + state.timer.remaining;
-      state.timer.running = true;
-      requestWake();
-    }
-    try { sessionStorage.setItem('liftlog.timer', JSON.stringify(state.timer)); } catch { /* ignore */ }
-    render();
+  if (name === 'paste-backup') {
+    await pasteBackup();
     return;
   }
-  if (name === 'timer-dismiss') {
-    state.timer = null;
-    try { sessionStorage.removeItem('liftlog.timer'); } catch { /* ignore */ }
-    releaseWake();
-    render();
+  if (name === 'apply-transfer-text') {
+    const field = document.getElementById('transfer-text');
+    applyTransferText(field ? field.value : state.transferDraft);
+    return;
+  }
+  if (name === 'dismiss-transfer') {
+    try { localStorage.setItem(TRANSFER_DISMISS_KEY, '1'); } catch { /* still leave the screen */ }
+    go(state.program ? '/' : '/settings');
     return;
   }
   if (name === 'export-csv') {
@@ -1452,13 +1478,110 @@ window.addEventListener('hashchange', () => {
   if (state.ready) render();
 });
 
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.timer?.running) requestWake();
-});
+function showUpdateBanner() {
+  const banner = document.getElementById('update-banner');
+  if (!banner) return;
+  banner.hidden = false;
+}
+
+function watchUpdates() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    if (event.data?.type === 'update-ready' && Date.now() - bootedAt > 1500) showUpdateBanner();
+  });
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (Date.now() - bootedAt > 1500) showUpdateBanner();
+  });
+  navigator.serviceWorker.getRegistration?.().then((reg) => {
+    if (reg?.waiting && navigator.serviceWorker.controller) showUpdateBanner();
+  }).catch(() => {});
+}
+
+function applyImportedBackup(parsed) {
+  let hadSessions = false;
+  try {
+    snapshotBeforeImport();
+    hadSessions = model.sessionCount(state.logs) > 0;
+  } catch {
+    state.error = 'Could not save a safety copy, so nothing was imported.';
+    render();
+    return;
+  }
+  const merged = model.mergeLogs(state.logs, parsed.logs);
+  state.logs = merged.logs;
+  if (!state.program && parsed.program) state.program = parsed.program;
+  if (!hadSessions && parsed.prefs && typeof parsed.prefs === 'object') {
+    if (parsed.prefs.unit === 'lb' || parsed.prefs.unit === 'kg') state.prefs.unit = parsed.prefs.unit;
+    if (typeof parsed.prefs.rpe === 'boolean') state.prefs.rpe = parsed.prefs.rpe;
+  }
+  state.transferSummary = model.mergeSummary(merged);
+  state.error = '';
+  state.unlockError = '';
+  try { persist(); }
+  catch {
+    state.error = 'Could not save on this phone (storage is blocked or full).';
+    render();
+    return;
+  }
+  if (currentRoute().name === 'transfer') render();
+  else go(state.program ? '/transfer' : '/transfer');
+}
+
+function applyTransferText(text) {
+  let data;
+  try { data = JSON.parse(String(text || '').trim()); }
+  catch {
+    state.error = 'That backup is not valid JSON.';
+    state.showTransferBox = true;
+    render();
+    return;
+  }
+  let parsed;
+  try { parsed = model.parseBackup(data); }
+  catch (error) {
+    state.error = error.message || 'That backup could not be read.';
+    state.showTransferBox = true;
+    render();
+    return;
+  }
+  state.transferDraft = String(text || '');
+  applyImportedBackup(parsed);
+}
+
+async function copyBackup() {
+  const text = JSON.stringify(exportPayload());
+  state.transferDraft = text;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
+    await navigator.clipboard.writeText(text);
+    state.transferNote = 'Copied. Open Lift Log from the home screen, then tap Paste backup.';
+    state.showTransferBox = false;
+    state.error = '';
+  } catch {
+    state.showTransferBox = true;
+    state.transferNote = 'Copy was blocked. Select the backup text below and copy it.';
+  }
+  render();
+}
+
+async function pasteBackup() {
+  try {
+    if (!navigator.clipboard?.readText) throw new Error('no clipboard read');
+    const text = await navigator.clipboard.readText();
+    if (!text) throw new Error('empty');
+    applyTransferText(text);
+    return;
+  } catch {
+    state.showTransferBox = true;
+    state.transferNote = 'Clipboard read was blocked. Long-press the box, choose Paste, then tap Restore pasted backup.';
+    render();
+  }
+}
 
 async function boot() {
+  bootedAt = Date.now();
   loadStored();
-  restoreTimer();
+  watchUpdates();
   const parsed = model.parseHash(location.hash);
   if (parsed.key) state.key = parsed.key;
   if (state.key && state.key.length === 43) {
@@ -1470,12 +1593,17 @@ async function boot() {
   if (parsed.key) await unlock(parsed.key);
   state.ready = true;
   document.documentElement.dataset.standalone = isStandalone() ? 'true' : 'false';
-  ensureTimerLoop();
   const route = model.parseHash(location.hash);
   if (state.key && !route.key && route.route !== '/') {
     if (replaceHash(route.route)) return;
   }
-  if (route.route === '/' && state.program) {
+  let dismissed = false;
+  try { dismissed = localStorage.getItem(TRANSFER_DISMISS_KEY) === '1'; } catch { dismissed = true; }
+  const offerTransfer = isStandalone() && model.sessionCount(state.logs) === 0 && !dismissed;
+  if (offerTransfer && (route.route === '/' || route.route.startsWith('/day/'))) {
+    if (replaceHash('/transfer')) return;
+  }
+  if (route.route === '/' && state.program && !offerTransfer) {
     const next = model.nextUp(entries(), state.logs);
     if (next && replaceHash(`/day/${next.week}/${next.day}`)) return;
     if (replaceHash('/program')) return;
