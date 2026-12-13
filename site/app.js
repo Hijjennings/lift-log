@@ -376,7 +376,7 @@ function exerciseCard(entry, exercise) {
       : `Last time · ${model.formatDisplayDate(previous.date)}`)
     : h('p', { class: 'last-time empty', 'data-testid': 'last-time', 'data-fallback': 'false' }, 'No previous log');
   card.append(banner);
-  if (previous?.sets?.some((set) => model.cleanText(set.weight) || model.cleanText(set.reps))) {
+  if (previous?.sets?.some((set) => model.cleanText(set.weight) || model.cleanText(set.reps) || (set.pauses || []).some((item) => model.cleanText(item)) || (set.drops || []).length || (set.cluster || []).length)) {
     card.append(h('button', {
       class: 'btn wide',
       type: 'button',
@@ -454,60 +454,64 @@ function exerciseCard(entry, exercise) {
   return card;
 }
 
+function logInput(entry, exercise, index, field, label, value, placeholder, part, partIndex) {
+  const props = {
+    type: 'text',
+    autocomplete: 'off',
+    autocapitalize: 'off',
+    autocorrect: 'off',
+    spellcheck: 'false',
+    'aria-label': label,
+    placeholder: placeholder || false,
+    'data-field': field,
+    'data-index': index,
+    'data-name': exercise.name,
+    'data-week': entry.week,
+    'data-day': entry.day,
+  };
+  if (part) {
+    props['data-part'] = part;
+    props['data-part-index'] = partIndex;
+  }
+  const input = h('input', props);
+  input.value = value || '';
+  return input;
+}
+
 function setBlock(entry, exercise, index, loggedSet = { weight: '', reps: '' }, prevSet, info) {
   const name = model.displayName(exercise.name);
   const unit = state.prefs.unit;
+  const line = model.setLine(exercise, index);
   const label = model.repForSet(exercise, index);
-  const performedText = prevSet ? model.formatPerformed(prevSet, unit) : '';
-  const weight = h('input', {
-    type: 'text',
-    autocomplete: 'off',
-    autocorrect: 'off',
-    spellcheck: 'false',
-    'aria-label': `Weight, set ${index + 1}, ${name}`,
-    placeholder: model.displayWeight(prevSet, unit),
-    'data-field': 'weight',
-    'data-index': index,
-    'data-name': exercise.name,
-    'data-week': entry.week,
-    'data-day': entry.day,
-  });
-  weight.value = model.displayWeight(loggedSet, unit);
-  const repsInput = h('input', {
-    type: 'text',
-    autocomplete: 'off',
-    autocorrect: 'off',
-    spellcheck: 'false',
-    'aria-label': `Reps, set ${index + 1}, ${name}`,
-    placeholder: model.cleanText(prevSet?.reps),
-    'data-field': 'reps',
-    'data-index': index,
-    'data-name': exercise.name,
-    'data-week': entry.week,
-    'data-day': entry.day,
-  });
-  repsInput.value = loggedSet?.reps || '';
+  const split = model.clusterSplit(line);
+  const dropCount = Math.max(model.dropExtraCount(line), (loggedSet.drops || []).length);
+  const pausePreset = model.isRestPauseLine(line);
+  const pauseCount = Math.max(pausePreset ? 1 : 0, (loggedSet.pauses || []).length);
+  const clusterCount = Math.max(split?.count || 0, (loggedSet.cluster || []).length);
   const step = model.weightStep(unit);
+  const performedText = prevSet ? model.formatPerformed(prevSet, unit) : '';
   const kids = [
     h('div', { class: 'set-label' }, [
       h('span', {}, info.dropSetIndex === index ? `Set ${index + 1} · Drop` : `Set ${index + 1}`),
-      label ? h('span', { class: 'rep-label' }, label) : null,
+      label && !split ? h('span', { class: 'rep-label' }, label) : null,
     ]),
-    h('p', { class: 'prev', 'data-testid': 'prev-set' }, [
+  ];
+  if (!clusterCount || performedText) {
+    kids.push(h('p', { class: 'prev', 'data-testid': 'prev-set' }, [
       h('span', {}, 'Last '),
       h('strong', {}, performedText || '—'),
-    ]),
-    h('div', { class: 'stepper' }, [
-      stepButton('−', 'weight', -step, index, exercise, entry, 'Decrease weight'),
-      weight,
-      h('span', { class: 'unit' }, unit),
-      stepButton('+', 'weight', step, index, exercise, entry, 'Increase weight'),
-    ]),
-    h('div', { class: 'stepper' }, [
-      stepButton('−', 'reps', -1, index, exercise, entry, 'Decrease reps'),
-      repsInput,
-      stepButton('+', 'reps', 1, index, exercise, entry, 'Increase reps'),
-      h('button', {
+    ]));
+  }
+  const pair = (field, aria, value, placeholder, part, partIndex, withRepsDone) => {
+    const input = logInput(entry, exercise, index, field, aria, value, placeholder, part, partIndex);
+    const row = [
+      stepButton('−', field, field === 'weight' ? -step : -1, index, exercise, entry, field === 'weight' ? 'Decrease weight' : 'Decrease reps', part, partIndex),
+      input,
+    ];
+    if (field === 'weight') row.push(h('span', { class: 'unit' }, unit));
+    row.push(stepButton('+', field, field === 'weight' ? step : 1, index, exercise, entry, field === 'weight' ? 'Increase weight' : 'Increase reps', part, partIndex));
+    if (withRepsDone) {
+      row.push(h('button', {
         class: 'set-done',
         type: 'button',
         'data-action': 'toggle-set',
@@ -517,32 +521,108 @@ function setBlock(entry, exercise, index, loggedSet = { weight: '', reps: '' }, 
         'data-day': entry.day,
         'aria-pressed': loggedSet?.done ? 'true' : 'false',
         'aria-label': `${loggedSet?.done ? 'Completed' : 'Mark'} set ${index + 1} done, ${name}`,
-      }, loggedSet?.done ? 'Done' : 'Done'),
-    ]),
-  ];
-  if (state.prefs.rpe) {
-    const rpe = h('input', {
-      inputmode: 'decimal',
-      autocomplete: 'off',
-      'aria-label': `RPE, set ${index + 1}, ${name}`,
-      placeholder: 'RPE',
-      'data-field': 'rpe',
+      }, 'Done'));
+    }
+    return h('div', { class: 'stepper' }, row);
+  };
+  if (clusterCount) {
+    for (let clusterIndex = 0; clusterIndex < clusterCount; clusterIndex += 1) {
+      const stored = loggedSet.cluster?.[clusterIndex];
+      const inherited = clusterIndex === 0 && !Array.isArray(loggedSet.cluster);
+      const weightValue = stored?.weight || (inherited ? (loggedSet.weight || '') : '');
+      const repsValue = stored?.reps || (inherited ? (loggedSet.reps || '') : '');
+      const previousRow = prevSet?.cluster?.[clusterIndex];
+      const previousText = previousRow ? model.formatPerformed(previousRow, unit) : '';
+      kids.push(h('div', { class: 'sub-row', 'data-testid': 'cluster-row', 'data-cluster-index': clusterIndex }, [
+        h('div', { class: 'set-label' }, [
+          h('span', {}, `Cluster ${clusterIndex + 1}`),
+          h('span', { class: 'rep-label' }, split?.reps || (previousText ? previousRow.reps : '') || ''),
+        ]),
+        previousText ? h('p', { class: 'prev', 'data-testid': 'cluster-last' }, [
+          h('span', {}, 'Last '),
+          h('strong', {}, previousText),
+        ]) : null,
+        pair('weight', `Cluster ${clusterIndex + 1} weight, set ${index + 1}, ${name}`, weightValue, model.displayWeight(previousRow, unit), 'cluster', clusterIndex, false),
+        pair('reps', `Cluster ${clusterIndex + 1} reps, set ${index + 1}, ${name}`, repsValue, model.cleanText(previousRow?.reps) || split?.reps || '', 'cluster', clusterIndex, false),
+      ]));
+    }
+    kids.push(h('button', {
+      class: 'set-done',
+      type: 'button',
+      'data-action': 'toggle-set',
       'data-index': index,
       'data-name': exercise.name,
       'data-week': entry.week,
       'data-day': entry.day,
-    });
-    rpe.value = loggedSet?.rpe || '';
+      'aria-pressed': loggedSet?.done ? 'true' : 'false',
+      'aria-label': `${loggedSet?.done ? 'Completed' : 'Mark'} set ${index + 1} done, ${name}`,
+    }, 'Done'));
+  } else {
+    kids.push(pair(
+      'weight',
+      `Weight, set ${index + 1}, ${name}`,
+      model.displayWeight(loggedSet, unit),
+      model.displayWeight(prevSet, unit),
+      '',
+      0,
+      false,
+    ));
+    kids.push(pair(
+      'reps',
+      `Reps, set ${index + 1}, ${name}`,
+      loggedSet?.reps || '',
+      model.cleanText(prevSet?.reps),
+      '',
+      0,
+      true,
+    ));
+  }
+  for (let pauseIndex = 0; pauseIndex < pauseCount; pauseIndex += 1) {
+    const value = loggedSet.pauses?.[pauseIndex] || '';
+    const previousPause = model.cleanText(prevSet?.pauses?.[pauseIndex]);
+    kids.push(h('div', { class: 'sub-row', 'data-testid': 'pause-row', 'data-pause-index': pauseIndex }, [
+      h('div', { class: 'set-label' }, [h('span', {}, pauseIndex === 0 ? 'After pause' : `After pause ${pauseIndex + 1}`)]),
+      previousPause ? h('p', { class: 'prev' }, [h('span', {}, 'Last '), h('strong', {}, previousPause)]) : null,
+      pair('reps', `After pause ${pauseIndex + 1}, set ${index + 1}, ${name}`, value, previousPause, 'pause', pauseIndex, false),
+    ]));
+  }
+  if (pausePreset || pauseCount) {
+    kids.push(h('button', {
+      class: 'btn',
+      type: 'button',
+      'data-action': 'add-pause',
+      'data-index': index,
+      'data-name': exercise.name,
+      'data-week': entry.week,
+      'data-day': entry.day,
+    }, '+ pause'));
+  }
+  for (let dropIndex = 0; dropIndex < dropCount; dropIndex += 1) {
+    const stored = loggedSet.drops?.[dropIndex] || {};
+    const previousRow = prevSet?.drops?.[dropIndex];
+    const previousText = previousRow ? model.formatPerformed(previousRow, unit) : '';
+    kids.push(h('div', { class: 'sub-row', 'data-testid': 'drop-row', 'data-drop-index': dropIndex }, [
+      h('div', { class: 'set-label' }, [h('span', {}, `Drop ${dropIndex + 1}`)]),
+      previousText ? h('p', { class: 'prev', 'data-testid': 'drop-last' }, [
+        h('span', {}, 'Last '),
+        h('strong', {}, previousText),
+      ]) : null,
+      pair('weight', `Drop ${dropIndex + 1} weight, set ${index + 1}, ${name}`, stored.weight || '', model.displayWeight(previousRow, unit), 'drop', dropIndex, false),
+      pair('reps', `Drop ${dropIndex + 1} reps, set ${index + 1}, ${name}`, stored.reps || '', model.cleanText(previousRow?.reps), 'drop', dropIndex, false),
+    ]));
+  }
+  if (state.prefs.rpe && !clusterCount) {
+    const rpe = logInput(entry, exercise, index, 'rpe', `RPE, set ${index + 1}, ${name}`, loggedSet?.rpe || '', 'RPE', '', 0);
     kids.push(h('div', { class: 'stepper' }, [
       h('span', { class: 'unit' }, 'RPE'),
       rpe,
     ]));
   }
-  return h('div', { class: 'set-block' }, kids);
+  return h('div', { class: 'set-block', 'data-set-index': index }, kids);
 }
 
-function stepButton(symbol, field, delta, index, exercise, entry, label) {
-  return h('button', {
+function stepButton(symbol, field, delta, index, exercise, entry, label, part, partIndex) {
+  const props = {
     class: 'step',
     type: 'button',
     'data-step': delta,
@@ -551,8 +631,13 @@ function stepButton(symbol, field, delta, index, exercise, entry, label) {
     'data-name': exercise.name,
     'data-week': entry.week,
     'data-day': entry.day,
-    'aria-label': `${label}, set ${index + 1}, ${model.displayName(exercise.name)}`,
-  }, symbol);
+    'aria-label': `${label}${part === 'cluster' ? `, Cluster ${Number(partIndex) + 1}` : ''}${part === 'drop' ? `, Drop ${Number(partIndex) + 1}` : ''}${part === 'pause' ? `, After pause ${Number(partIndex) + 1}` : ''}, set ${index + 1}, ${model.displayName(exercise.name)}`,
+  };
+  if (part) {
+    props['data-part'] = part;
+    props['data-part-index'] = partIndex;
+  }
+  return h('button', props, symbol);
 }
 
 function renderDay(route) {
@@ -943,18 +1028,31 @@ function entryFrom(node) {
 function onSetEdit(input, value) {
   const entry = entryFrom(input);
   if (!entry) return;
-  const stored = input.dataset.field === 'rpe' ? model.sanitizeRpe(value) : model.storeText(value);
-  model.setLoggedSet(
-    state.logs,
-    entry,
-    input.dataset.name,
-    Number(input.dataset.index),
-    input.dataset.field,
-    stored,
-    Date.now(),
-    state.prefs.unit,
-  );
-  if (input.value !== stored) input.value = stored;
+  if (input.dataset.part) {
+    model.setLoggedPart(
+      state.logs,
+      entry,
+      input.dataset.name,
+      Number(input.dataset.index),
+      input.dataset.part,
+      Number(input.dataset.partIndex),
+      input.dataset.field,
+      value,
+      Date.now(),
+      state.prefs.unit,
+    );
+  } else {
+    model.setLoggedSet(
+      state.logs,
+      entry,
+      input.dataset.name,
+      Number(input.dataset.index),
+      input.dataset.field,
+      value,
+      Date.now(),
+      state.prefs.unit,
+    );
+  }
   remember();
 }
 
@@ -1206,7 +1304,9 @@ app.addEventListener('click', async (event) => {
     const candidates = app.querySelectorAll(
       `input[data-field="${field}"][data-index="${step.dataset.index}"][data-week="${step.dataset.week}"][data-day="${step.dataset.day}"]`,
     );
-    const input = [...candidates].find((item) => item.dataset.name === step.dataset.name);
+    const input = [...candidates].find((item) => item.dataset.name === step.dataset.name
+      && (item.dataset.part || '') === (step.dataset.part || '')
+      && String(item.dataset.partIndex || '') === String(step.dataset.partIndex || ''));
     if (!input) return;
     const next = field === 'weight'
       ? model.stepWeight(input.value, Number(step.dataset.step), input.placeholder)
@@ -1231,6 +1331,14 @@ app.addEventListener('click', async (event) => {
   }
   if (name === 'toggle-rpe') {
     state.prefs.rpe = !state.prefs.rpe;
+    remember();
+    render();
+    return;
+  }
+  if (name === 'add-pause') {
+    const entry = entryFrom(action);
+    if (!entry) return;
+    model.addPauseBox(state.logs, entry, action.dataset.name, Number(action.dataset.index));
     remember();
     render();
     return;

@@ -1,6 +1,6 @@
 /* Lift Log shell. The install key stays in this device's cache and in the manifest fragment.
    It is never added to a query string. Bump CACHE when shipping asset changes. */
-const CACHE = 'liftlog-shell-v6';
+const CACHE = 'liftlog-shell-v7';
 const INSTALL_CACHE = 'liftlog-install';
 const ASSETS = [
   './index.html',

@@ -337,6 +337,11 @@ h2.ex-title, h3.ex-title { margin: 0; font-size: inherit; }
   padding: 8px 0 12px;
   border-top: 0.5px solid var(--line);
 }
+.sub-row {
+  margin: 4px 0 10px;
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+}
 .set-label {
   display: flex;
   justify-content: space-between;

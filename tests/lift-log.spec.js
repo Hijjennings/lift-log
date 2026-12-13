@@ -206,10 +206,11 @@ test('logs sets, shows last time, and checks off a day', async ({ page }) => {
   await first.locator('input[data-field="weight"]').nth(1).fill('95');
   await first.locator('input[data-field="reps"]').nth(1).fill('10');
   await expect(page.locator('#save-state')).toHaveText('Saved');
-  await first.getByRole('button', { name: 'Increase weight, set 3, Sample Exercise A' }).click();
-  await expect(first.locator('input[data-field="weight"]').nth(2)).toHaveValue('2.5');
+  await expect(first.locator('[data-testid="cluster-row"]')).toHaveCount(6);
+  await first.getByRole('button', { name: 'Increase weight, Cluster 1, set 3, Sample Exercise A' }).click();
+  await expect(first.locator('[data-testid="cluster-row"]').first().locator('input[data-field="weight"]')).toHaveValue('2.5');
   await first.getByRole('button', { name: 'Add set' }).click();
-  await expect(first.locator('input[data-field="weight"]')).toHaveCount(4);
+  await expect(first.locator('input[data-field="weight"]')).toHaveCount(9);
   await page.getByRole('button', { name: 'Mark day complete' }).click();
   await expect(page.getByRole('button', { name: 'Completed · Undo' })).toHaveAttribute('aria-pressed', 'true');
 
