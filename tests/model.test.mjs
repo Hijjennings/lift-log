@@ -11,8 +11,13 @@ import {
   classifyExercise,
   emptyLogs,
   entryFlag,
+  entryWorkout,
+  estimated1RM,
   findPrevious,
   historySeries,
+  leadingNumber,
+  mergeLogs,
+  mergeSummary,
   isRestEntry,
   isoDate,
   migrateLogs,
@@ -26,7 +31,10 @@ import {
   repForSet,
   setCompleted,
   setLoggedSet,
+  setPerformedName,
   setSessionDate,
+  stepReps,
+  stepWeight,
   validateProgram,
 } from '../site/model.js';
 
@@ -250,6 +258,154 @@ test('the install hash keeps the key beside the route', () => {
   assert.equal(parseHash('#k=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ&/day/1/2').route, '/day/1/2');
   assert.equal(parseHash('#/settings').key, '');
   assert.equal(parseHash('#/settings').route, '/settings');
+});
+
+test('free text is stored exactly and math uses a leading number or skips', () => {
+  const logs = emptyLogs();
+  const entry = buildEntries(sample)[0];
+  setLoggedSet(logs, entry, 'Sample Exercise A', 0, 'weight', 'BW+25');
+  setLoggedSet(logs, entry, 'Sample Exercise A', 0, 'reps', '12/10');
+  setLoggedSet(logs, entry, 'Sample Exercise A', 1, 'weight', '135+chains');
+  setLoggedSet(logs, entry, 'Sample Exercise A', 1, 'reps', '8-10');
+  const sets = logs.sessions['1-1'].exercises['sample exercise a'].sets;
+  assert.equal(sets[0].weight, 'BW+25');
+  assert.equal(sets[0].reps, '12/10');
+  assert.equal(sets[1].weight, '135+chains');
+  assert.equal(sets[1].reps, '8-10');
+  assert.equal(leadingNumber('BW'), null);
+  assert.equal(leadingNumber('25s').value, 25);
+  assert.equal(leadingNumber('BW+25'), null);
+  assert.equal(stepWeight('135+chains', 2.5, ''), '137.5+chains');
+  assert.equal(stepWeight('BW', 2.5, ''), 'BW');
+  assert.equal(stepWeight('', 2.5, ''), '2.5');
+  assert.equal(stepReps('8-10', 1, ''), '9-10');
+  assert.equal(stepReps('12/10', -1, ''), '11/10');
+  assert.equal(estimated1RM('BW', '10'), null);
+  assert.ok(estimated1RM('135+chains', '8') > 135);
+  const csv = buildCsv(buildEntries(sample), logs);
+  assert.match(csv, /BW\+25/);
+  assert.match(csv, /12\/10/);
+  assert.match(csv, /135\+chains/);
+  assert.match(csv, /8-10/);
+});
+
+test('last time stays on the same workout type and history still sees every day', () => {
+  const program = {
+    source: 'FAKE',
+    schedule: [],
+    days: [1, 2, 4].map((day) => ({
+      week: 1,
+      day,
+      dayOfWeek: 'Monday',
+      workout: day === 2 ? 'Push 2' : 'Push 1',
+      titlePrinted: day === 2 ? 'Push 2' : 'Push 1',
+      isRest: false,
+      exercises: [{ name: 'Bench', sets: 1, reps: ['5'], tempo: null, rest: null, notes: 'Can Substitute W/ Dumbbell Bench' }],
+    })).concat([{
+      week: 2,
+      day: 1,
+      dayOfWeek: 'Monday',
+      workout: 'Push 1',
+      titlePrinted: 'Push 1',
+      isRest: false,
+      exercises: [{ name: 'Bench', sets: 1, reps: ['5'], tempo: null, rest: null, notes: null }],
+    }, {
+      week: 2,
+      day: 2,
+      dayOfWeek: 'Tuesday',
+      workout: 'Push 2',
+      titlePrinted: 'Push 2',
+      isRest: false,
+      exercises: [{ name: 'Bench', sets: 1, reps: ['5'], tempo: null, rest: null, notes: null }],
+    }]),
+    deload: { title: 'Deload', paragraphs: ['Rest.'] },
+    glossary: [],
+  };
+  const entries = buildEntries(program);
+  const logs = emptyLogs();
+  const push1a = entries.find((entry) => entry.week === 1 && entry.day === 1);
+  const push2 = entries.find((entry) => entry.week === 1 && entry.day === 2);
+  const push1b = entries.find((entry) => entry.week === 1 && entry.day === 4);
+  const laterPush1 = entries.find((entry) => entry.week === 2 && entry.day === 1);
+  setLoggedSet(logs, push1a, 'Bench', 0, 'weight', '100', 1_000);
+  setLoggedSet(logs, push1a, 'Bench', 0, 'reps', '5', 1_000);
+  setSessionDate(logs, push1a, '2026-11-01');
+  setLoggedSet(logs, push2, 'Bench', 0, 'weight', '200', 2_000);
+  setLoggedSet(logs, push2, 'Bench', 0, 'reps', '3', 2_000);
+  setSessionDate(logs, push2, '2026-11-05');
+  setPerformedName(logs, push2, 'Bench', 'Dumbbell Bench');
+  setLoggedSet(logs, push1b, 'Bench', 0, 'weight', '110', 3_000);
+  setLoggedSet(logs, push1b, 'Bench', 0, 'reps', '5', 3_000);
+  setSessionDate(logs, push1b, '2026-11-03');
+
+  const same = findPrevious(logs, laterPush1, 'Bench', { workout: entryWorkout(laterPush1), entries });
+  assert.equal(same.sets[0].weight, '110');
+  assert.equal(same.date, '2026-11-03');
+  assert.equal(same.workout, 'Push 1');
+  const other = findPrevious(logs, laterPush1, 'Dumbbell Bench', { workout: 'Push 2', entries });
+  assert.equal(other.sets[0].weight, '200');
+  assert.equal(findPrevious(logs, laterPush1, 'Dumbbell Bench', { workout: 'Push 1', entries }), null);
+
+  setSessionDate(logs, push2, '2026-10-01');
+  const afterBackdate = findPrevious(logs, push2, 'Dumbbell Bench', { workout: 'Push 2', entries });
+  assert.equal(afterBackdate, null);
+  const push1After = findPrevious(logs, laterPush1, 'Bench', { workout: 'Push 1', entries });
+  assert.equal(push1After.sets[0].weight, '110');
+  assert.equal(historySeries(logs, 'Bench').length, 2);
+  assert.equal(bestEffort(logs, 'Bench').weight, '110');
+});
+
+test('merge adds sessions and skips exact duplicate sets', () => {
+  const current = {
+    sessions: {
+      '1-1': {
+        week: 1,
+        day: 1,
+        date: '2026-10-01',
+        startedAt: 10,
+        completed: true,
+        exercises: {
+          'bench': { name: 'Bench', sets: [{ weight: '100', reps: '5', unit: 'lb' }] },
+        },
+      },
+    },
+  };
+  const incoming = {
+    sessions: {
+      '1-1': {
+        week: 1,
+        day: 1,
+        date: '2026-10-01',
+        startedAt: 10,
+        completed: true,
+        exercises: {
+          'bench': { name: 'Bench', sets: [{ weight: '100', reps: '5' }, { weight: 'BW+25', reps: '8' }] },
+        },
+      },
+      '1-2': {
+        week: 1,
+        day: 2,
+        date: '2026-10-03',
+        startedAt: 20,
+        completed: false,
+        exercises: {
+          'bench': { name: 'Bench', sets: [{ weight: '200', reps: '3' }] },
+        },
+      },
+    },
+  };
+  const first = mergeLogs(current, incoming);
+  assert.equal(first.addedSessions, 1);
+  assert.equal(first.addedSets, 1);
+  assert.equal(first.logs.sessions['1-1'].exercises.bench.sets[0].weight, '100');
+  assert.equal(first.logs.sessions['1-1'].exercises.bench.sets[1].weight, 'BW+25');
+  assert.equal(first.logs.sessions['1-2'].exercises.bench.sets[0].weight, '200');
+  const second = mergeLogs(first.logs, incoming);
+  assert.equal(second.addedSessions, 0);
+  assert.equal(second.addedSets, 0);
+  assert.equal(second.logs.sessions['1-1'].exercises.bench.sets.length, 2);
+  assert.match(mergeSummary(second), /Added 0 sessions, skipped/);
+  assert.deepEqual(second.logs.sessions['1-1'].exercises.bench.sets.map((set) => set.weight), ['100', 'BW+25']);
 });
 
 test('validation rejects a program with no days and tolerates extra fields', () => {

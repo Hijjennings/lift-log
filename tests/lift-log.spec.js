@@ -149,11 +149,13 @@ test('fresh standalone storage launched at start_url has the program', async ({ 
   }));
   const start = manifest.start_url.replace(/^\.\//, '');
   await fresh.goto(`/${start}`);
-  await expect(fresh.getByRole('heading', { name: 'Week 1 Day 1: Sample Push' })).toBeVisible();
+  await expect(fresh.getByRole('heading', { name: 'Backup & transfer' })).toBeVisible();
   expect(await fresh.evaluate(() => document.documentElement.dataset.standalone)).toBe('true');
   const stored = await fresh.evaluate(() => localStorage.getItem('liftlog.program.v1'));
   expect(stored).toContain('Sample Exercise A');
   expect(urls.every((url) => !url.includes(key))).toBe(true);
+  await fresh.getByRole('button', { name: 'Not now' }).click();
+  await expect(fresh.getByRole('heading', { name: 'Week 1 Day 1: Sample Push' })).toBeVisible();
   await context.setOffline(true);
   await fresh.reload();
   await expect(fresh.getByRole('heading', { name: 'Week 1 Day 1: Sample Push' })).toBeVisible();
@@ -190,8 +192,10 @@ test('logs sets, shows last time, and checks off a day', async ({ page }) => {
   await expect(first).toContainText('Rest 90 sec');
   await expect(first).toContainText('Sample note only.');
   await expect(first.getByTestId('last-time')).toHaveText('No previous log');
-  await expect(first.locator('input[data-field="weight"]').first()).toHaveAttribute('inputmode', 'decimal');
-  await expect(first.locator('input[data-field="reps"]').first()).toHaveAttribute('inputmode', 'numeric');
+  await expect(first.locator('input[data-field="weight"]').first()).toHaveAttribute('type', 'text');
+  await expect(first.locator('input[data-field="reps"]').first()).toHaveAttribute('type', 'text');
+  await expect(first.locator('input[data-field="weight"]').first()).not.toHaveAttribute('inputmode', /.+/);
+  await expect(page.getByTestId('rest-timer')).toHaveCount(0);
 
   const second = page.locator('[data-exercise="sample exercise b"]');
   await expect(second.locator('.reps li')).toHaveText(['8-12']);
@@ -212,7 +216,8 @@ test('logs sets, shows last time, and checks off a day', async ({ page }) => {
   await page.goto('/#/day/1/2');
   await expect(page.getByTestId('footer-note')).toHaveText('Sample footer note.');
   const later = page.locator('[data-exercise="sample exercise a"]');
-  await expect(later.getByTestId('last-time')).toContainText('Last time');
+  await expect(later.getByTestId('last-time')).toContainText('Other workout');
+  await expect(later.getByTestId('last-time')).toHaveAttribute('data-fallback', 'true');
   await expect(later.getByTestId('last-time')).toHaveAttribute('data-date', /\d{4}-\d{2}-\d{2}/);
   await expect(later.getByTestId('prev-set').nth(0)).toContainText('100 lb × 12');
   await expect(later.getByTestId('prev-set').nth(1)).toContainText('95 lb × 10');
@@ -391,7 +396,8 @@ test('CSV and JSON backup round-trip, and the backup omits the key', async ({ pa
   await page.goto('/#/settings');
   page.once('dialog', (dialog) => dialog.accept());
   await page.locator('#backup-file').setInputFiles(backupPath);
-  await expect(page.getByRole('heading', { name: /Week 1 Day/ })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Backup & transfer' })).toBeVisible();
+  await expect(page.getByTestId('transfer-summary')).toContainText('Added');
   await page.goto('/#/program');
   await expect(page.locator('[data-screen="home"]')).toBeVisible();
   await expect(page.locator('a.day-link[data-week="1"][data-day="1"]')).toHaveAttribute('aria-label', /completed/);
@@ -436,7 +442,7 @@ test('v1 logs stored on the phone survive the upgrade', async ({ page }) => {
   }, { program: sample, stored: logs });
   await page.goto('/#/day/1/2');
   const later = page.locator('[data-exercise="sample exercise a"]');
-  await expect(later.getByTestId('last-time')).toContainText('Last time');
+  await expect(later.getByTestId('last-time')).toContainText('Other workout');
   await expect(later.getByTestId('last-time')).toHaveAttribute('data-date', '2026-10-01');
   await expect(later.getByTestId('prev-set').first()).toContainText('100 lb × 12');
   await page.goto('/#/settings');
@@ -481,7 +487,7 @@ test('iphone screenshots in light and dark', async ({ page }) => {
 
   await page.emulateMedia({ colorScheme: 'light' });
   await page.goto('/#/day/1/2');
-  await expect(page.locator('[data-exercise="sample exercise a"]').getByTestId('last-time')).toContainText('Last time');
+  await expect(page.locator('[data-exercise="sample exercise a"]').getByTestId('last-time')).toContainText('Other workout');
   await page.screenshot({ path: path.join(shots, 'screenshot_workout_light_iphone.png'), scale: 'css' });
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: path.join(shots, 'screenshot_workout_dark_iphone.png'), scale: 'css' });
@@ -500,12 +506,5 @@ test('iphone screenshots in light and dark', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: path.join(shots, 'screenshot_history_dark_iphone.png'), scale: 'css' });
   await page.getByTestId('history-sheet').getByRole('button', { name: 'Done' }).click();
-
-  await page.emulateMedia({ colorScheme: 'light' });
-  await page.goto('/#/day/1/1');
-  await page.getByRole('button', { name: 'Mark set 1 done, Sample Exercise A' }).click();
-  await expect(page.getByTestId('rest-timer')).toContainText('1:30');
-  await page.screenshot({ path: path.join(shots, 'screenshot_timer_light_iphone.png'), scale: 'css' });
-  await page.emulateMedia({ colorScheme: 'dark' });
-  await page.screenshot({ path: path.join(shots, 'screenshot_timer_dark_iphone.png'), scale: 'css' });
+  await expect(page.getByTestId('rest-timer')).toHaveCount(0);
 });

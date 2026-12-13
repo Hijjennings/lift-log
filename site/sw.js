@@ -1,6 +1,6 @@
 /* Lift Log shell. The install key stays in this device's cache and in the manifest fragment.
    It is never added to a query string. Bump CACHE when shipping asset changes. */
-const CACHE = 'liftlog-shell-v5';
+const CACHE = 'liftlog-shell-v6';
 const INSTALL_CACHE = 'liftlog-install';
 const ASSETS = [
   './index.html',
@@ -30,7 +30,11 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(caches.keys()
     .then((keys) => Promise.all(keys.filter((key) => key !== CACHE && key !== INSTALL_CACHE).map((key) => caches.delete(key))))
-    .then(() => self.clients.claim()));
+    .then(() => self.clients.claim())
+    .then(() => self.clients.matchAll({ type: 'window' }))
+    .then((clients) => {
+      clients.forEach((client) => client.postMessage({ type: 'update-ready' }));
+    }));
 });
 
 self.addEventListener('message', (event) => {

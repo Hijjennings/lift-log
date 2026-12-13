@@ -55,6 +55,7 @@ html, body {
   min-height: 100%;
   background: var(--bg);
   color: var(--ink);
+  overflow-x: clip;
 }
 
 body {
@@ -72,6 +73,7 @@ body {
 }
 
 button, input, textarea, select { font: inherit; color: inherit; }
+input, textarea, select { font-size: max(16px, 1rem); }
 button { background: none; border: 0; padding: 0; }
 a { color: var(--link); }
 
@@ -105,9 +107,21 @@ button, .btn, .day-link, .tab, .step, .set-done, .nav-back {
   padding-bottom: calc(var(--tab) + var(--dock) + 16px + env(safe-area-inset-bottom));
 }
 
-.screen.with-dock.with-timer {
-  padding-bottom: calc(var(--tab) + var(--dock) + var(--timer) + 20px + env(safe-area-inset-bottom));
+#update-banner {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 12px 16px;
+  border: 0;
+  background: var(--tint);
+  color: var(--tint-ink);
+  font-weight: 700;
+  text-align: center;
 }
+#update-banner[hidden] { display: none; }
 
 .screen-title {
   margin: 0 0 8px;

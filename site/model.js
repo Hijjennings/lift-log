@@ -230,19 +230,28 @@ export function formatDisplayDate(iso) {
   return `${month} ${Number(match[3])}, ${match[1]}`;
 }
 
+/** Keep free text such as BW, 25s, 8-10, 135+chains. Cap only for storage size. */
+export function storeText(raw) {
+  return String(raw ?? '').slice(0, 120);
+}
+
 export function sanitizeWeight(raw) {
-  let value = String(raw ?? '').replace(/[^\d.]/g, '');
-  const dot = value.indexOf('.');
-  if (dot !== -1) {
-    value = value.slice(0, dot + 1) + value.slice(dot + 1).replace(/\./g, '');
-    const [whole, fraction = ''] = value.split('.');
-    value = `${whole}.${fraction.slice(0, 2)}`;
-  }
-  return value.slice(0, 8);
+  return storeText(raw);
 }
 
 export function sanitizeReps(raw) {
-  return String(raw ?? '').replace(/\D/g, '').slice(0, 4);
+  return storeText(raw);
+}
+
+/** Leading number, if the text starts with one. BW+25 and chains have none. */
+export function leadingNumber(raw) {
+  const text = String(raw ?? '');
+  const match = /^\s*(\d+(?:\.\d+)?)/.exec(text);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  const end = match.index + match[0].length;
+  return { value, start: end - match[1].length, end, raw: match[1] };
 }
 
 export function formatNumber(value) {
@@ -252,19 +261,27 @@ export function formatNumber(value) {
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
+function stepField(current, delta, placeholder, reps) {
+  const typed = String(current ?? '');
+  const blank = cleanText(typed) === '';
+  const source = blank ? String(placeholder ?? '') : typed;
+  const lead = leadingNumber(source);
+  if (!lead) {
+    if (cleanText(source) !== '') return typed;
+    const next = Math.max(0, delta);
+    return reps ? String(Math.round(next)) : formatNumber(next);
+  }
+  const next = Math.max(0, lead.value + delta);
+  const formatted = reps ? String(Math.round(next)) : formatNumber(next);
+  return `${source.slice(0, lead.start)}${formatted}${source.slice(lead.end)}`;
+}
+
 export function stepWeight(current, delta, placeholder) {
-  const typed = cleanText(current);
-  const source = typed === '' ? cleanText(placeholder) : typed;
-  const base = source === '' || !Number.isFinite(Number(source)) ? 0 : Number(source);
-  return formatNumber(Math.max(0, base + delta));
+  return stepField(current, delta, placeholder, false);
 }
 
 export function stepReps(current, delta, placeholder) {
-  const typed = cleanText(current);
-  const source = typed === '' ? cleanText(placeholder) : typed;
-  const parsed = parseInt(source, 10);
-  const base = source === '' || !Number.isFinite(parsed) ? 0 : parsed;
-  return String(Math.max(0, base + delta));
+  return stepField(current, delta, placeholder, true);
 }
 
 function touchLogged(session, now) {
@@ -344,21 +361,35 @@ export function performedDate(session) {
   return '';
 }
 
+export function normalizeWorkout(value) {
+  return cleanText(value).toLowerCase().replace(/\s+/g, ' ');
+}
+
+function workoutOfSession(session, entries) {
+  if (typeof session?.workout === 'string' && cleanText(session.workout)) return cleanText(session.workout);
+  const match = (entries || []).find((item) => item.week === session.week && item.day === session.day);
+  return match ? entryWorkout(match) : '';
+}
+
 /**
  * Most recent other session of this exercise by the date it was performed.
- * Program order and the time the row was typed do not decide "last time".
+ * Pass options.workout (Push 1, Push 2, …) to stay on that program workout.
  * A back-dated session counts. A session dated after the one on screen does not.
  * Same-day ties break on startedAt, then program position.
  */
-export function findPrevious(logs, entry, exerciseName) {
+export function findPrevious(logs, entry, exerciseName, options = {}) {
   const target = normalizeName(exerciseName);
   if (!target || !entry) return null;
+  const wanted = options.workout ? normalizeWorkout(options.workout) : '';
+  const list = options.entries || [];
   const current = logs?.sessions?.[sessionId(entry)];
   const currentDate = current ? performedDate(current) : '';
   const currentStarted = current?.startedAt ?? null;
   let best = null;
   for (const session of Object.values(logs?.sessions || {})) {
     if (session.week === entry.week && session.day === entry.day) continue;
+    const sessionWorkout = workoutOfSession(session, list);
+    if (wanted && normalizeWorkout(sessionWorkout) !== wanted) continue;
     let exercise = null;
     for (const [key, item] of Object.entries(session.exercises || {})) {
       const name = normalizeName(item?.name) || key;
@@ -383,6 +414,7 @@ export function findPrevious(logs, entry, exerciseName) {
       date,
       week: session.week,
       day: session.day,
+      workout: sessionWorkout,
       name: exercise.name,
       sets: exercise.sets.map((set) => ({
         weight: String(set?.weight ?? ''),
@@ -407,10 +439,13 @@ export function formatPerformed(set, displayUnit) {
   const unit = displayUnit === 'kg' || (!displayUnit && from === 'kg') ? 'kg' : 'lb';
   const weight = cleanText(set?.weight);
   const reps = cleanText(set?.reps);
-  const shown = weight ? (displayUnit && displayUnit !== from ? convertWeight(weight, from, displayUnit) : weight) : '';
+  const shown = weight
+    ? (displayUnit && displayUnit !== from ? convertWeight(weight, from, displayUnit) : weight)
+    : '';
   const label = unit === 'kg' ? 'kg' : 'lb';
-  if (shown && reps) return `${shown} ${label} × ${reps}`;
-  if (shown) return `${shown} ${label}`;
+  const numeric = shown && leadingNumber(shown) && leadingNumber(shown).end === shown.length;
+  if (shown && reps) return numeric ? `${shown} ${label} × ${reps}` : `${shown} × ${reps}`;
+  if (shown) return numeric ? `${shown} ${label}` : shown;
   if (reps) return `${reps} reps`;
   return '';
 }
@@ -548,12 +583,13 @@ export function weightStep(unit) {
 export function convertWeight(value, fromUnit, toUnit) {
   const from = fromUnit === 'kg' ? 'kg' : 'lb';
   const to = toUnit === 'kg' ? 'kg' : 'lb';
-  const text = cleanText(value);
-  if (!text || !Number.isFinite(Number(text))) return '';
-  if (from === to) return formatNumber(Number(text));
-  const pounds = from === 'kg' ? Number(text) * LB_PER_KG : Number(text);
+  const text = String(value ?? '');
+  const lead = leadingNumber(text);
+  if (!lead) return cleanText(text) ? text : '';
+  if (from === to) return text;
+  const pounds = from === 'kg' ? lead.value * LB_PER_KG : lead.value;
   const out = to === 'kg' ? pounds / LB_PER_KG : pounds;
-  return formatNumber(out);
+  return `${text.slice(0, lead.start)}${formatNumber(out)}${text.slice(lead.end)}`;
 }
 
 export function displayWeight(set, unit) {
@@ -680,10 +716,10 @@ export function platePlan(weight, unit = 'lb') {
 }
 
 export function estimated1RM(weight, reps) {
-  const pounds = Number(weight);
-  const count = Number(reps);
-  if (!Number.isFinite(pounds) || pounds <= 0) return null;
-  if (!Number.isFinite(count) || count < 1 || count > 12) return null;
+  const pounds = leadingNumber(weight)?.value;
+  const count = leadingNumber(reps)?.value;
+  if (pounds == null || pounds <= 0) return null;
+  if (count == null || count < 1 || count > 12) return null;
   if (count === 1) return pounds;
   return pounds * (1 + count / 30);
 }
@@ -753,7 +789,9 @@ export function applySame(logs, entry, exerciseName, previous, unit = 'lb', now 
     const reps = cleanText(set.reps);
     if (!weight && !reps) return;
     if (weight) {
-      setLoggedSet(logs, entry, exerciseName, index, 'weight', convertWeight(weight, set.unit || 'lb', unit), now, unit);
+      const from = set.unit || 'lb';
+      const next = from === unit ? weight : convertWeight(weight, from, unit);
+      setLoggedSet(logs, entry, exerciseName, index, 'weight', next || weight, now, unit);
     }
     if (reps) setLoggedSet(logs, entry, exerciseName, index, 'reps', reps, now, unit);
     any = true;
@@ -814,6 +852,101 @@ export function bestEffort(logs, exerciseName) {
     }
   }
   return best;
+}
+
+function setIdentity(set) {
+  return `${String(set?.weight ?? '')}\u0000${String(set?.reps ?? '')}`;
+}
+
+export function sessionCount(logs) {
+  return Object.values(logs?.sessions || {}).filter((session) => (
+    session?.completed === true
+    || Object.values(session?.exercises || {}).some((exercise) => (exercise?.sets || []).some(filledSet))
+  )).length;
+}
+
+export function latestLogDate(logs) {
+  let best = '';
+  for (const session of Object.values(logs?.sessions || {})) {
+    const date = performedDate(session);
+    if (date > best) best = date;
+  }
+  return best;
+}
+
+/**
+ * Add incoming sessions and sets. Never replace or delete what is already stored.
+ * The same weight and reps text on an existing session is a duplicate and is skipped.
+ */
+export function mergeLogs(current, incoming) {
+  const clone = structuredClone(migrateLogs(current).sessions);
+  const extra = migrateLogs(incoming);
+  let addedSessions = 0;
+  let skippedSessions = 0;
+  let addedSets = 0;
+  let skippedSets = 0;
+  for (const [id, incomingSession] of Object.entries(extra.sessions)) {
+    if (!incomingSession || typeof incomingSession !== 'object') continue;
+    if (!clone[id]) {
+      clone[id] = structuredClone(incomingSession);
+      addedSessions += 1;
+      continue;
+    }
+    const local = clone[id];
+    local.exercises = local.exercises && typeof local.exercises === 'object' ? local.exercises : {};
+    let addedHere = 0;
+    for (const [key, incomingExercise] of Object.entries(incomingSession.exercises || {})) {
+      if (!incomingExercise || typeof incomingExercise !== 'object') continue;
+      const nameKey = normalizeName(incomingExercise.name) || key;
+      const localKey = local.exercises[key]
+        ? key
+        : Object.keys(local.exercises).find((item) => (normalizeName(local.exercises[item]?.name) || item) === nameKey);
+      if (!localKey) {
+        local.exercises[key] = structuredClone(incomingExercise);
+        const count = (incomingExercise.sets || []).filter(filledSet).length;
+        addedSets += count;
+        addedHere += count;
+        continue;
+      }
+      const localExercise = local.exercises[localKey];
+      const sets = Array.isArray(localExercise.sets) ? localExercise.sets.map((set) => ({ ...set })) : [];
+      const seen = new Set(sets.filter(filledSet).map(setIdentity));
+      for (const set of incomingExercise.sets || []) {
+        if (!filledSet(set)) continue;
+        const identity = setIdentity(set);
+        if (seen.has(identity)) {
+          skippedSets += 1;
+          continue;
+        }
+        sets.push(structuredClone(set));
+        seen.add(identity);
+        addedSets += 1;
+        addedHere += 1;
+      }
+      localExercise.sets = sets;
+      if (!localExercise.note && incomingExercise.note) localExercise.note = incomingExercise.note;
+      if (!localExercise.name && incomingExercise.name) localExercise.name = incomingExercise.name;
+    }
+    if (!local.date && incomingSession.date) local.date = incomingSession.date;
+    if (!local.startedAt && incomingSession.startedAt) local.startedAt = incomingSession.startedAt;
+    if (!local.completed && incomingSession.completed) local.completed = true;
+    if (!local.note && incomingSession.note) local.note = incomingSession.note;
+    if (!local.workout && incomingSession.workout) local.workout = incomingSession.workout;
+    if (addedHere === 0) skippedSessions += 1;
+  }
+  return { logs: { sessions: clone }, addedSessions, skippedSessions, addedSets, skippedSets };
+}
+
+export function mergeSummary(result) {
+  const added = result.addedSets && result.addedSessions === 0
+    ? `Added ${result.addedSets} sets`
+    : result.addedSets
+      ? `Added ${result.addedSessions} sessions and ${result.addedSets} sets`
+      : `Added ${result.addedSessions} sessions`;
+  const skipped = result.skippedSets
+    ? `skipped ${result.skippedSessions} duplicates and ${result.skippedSets} duplicate sets`
+    : `skipped ${result.skippedSessions} duplicates`;
+  return `${added}, ${skipped}`;
 }
 
 export function parseHash(hash) {

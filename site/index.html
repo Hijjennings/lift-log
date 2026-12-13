@@ -24,6 +24,7 @@
   </script>
 </head>
 <body>
+  <button id="update-banner" type="button" hidden>Update available, tap to reload</button>
   <div id="app" class="app">
     <p class="boot">Opening Lift Log…</p>
   </div>
@@ -31,5 +32,10 @@
     <p class="boot">Lift Log needs JavaScript. It still keeps your data on this phone.</p>
   </noscript>
   <script type="module" src="app.js"></script>
+  <script>
+    document.getElementById('update-banner').addEventListener('click', function () {
+      location.reload();
+    });
+  </script>
 </body>
 </html>

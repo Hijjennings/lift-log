@@ -10,13 +10,13 @@ Open the personal link (`https://hijjennings.github.io/lift-log/#k=…`) in Safa
 
 To keep it on the Home Screen: from that Safari page, tap Share, then Add to Home Screen, then open the icon once while online. The icon’s start URL carries the same fragment, so the Home Screen app (which does not share Safari’s storage) can unlock the program into its own storage. After that, the app opens straight to the next workout, including offline.
 
-Workouts follow program order. Rest days are optional. Log any day whenever you do it, and edit the performed date if you need to back-date a session. There is no missed-day state.
+Workouts follow program order. Rest days are optional. Log any day whenever you do it, and edit the performed date if you need to back-date a session. There is no missed-day state. Last time matches the same program workout (Push 1 stays with Push 1). Weight and reps accept text such as `BW` or `135+chains`.
 
-Settings has export (CSV and a JSON backup), restore, units, and the rest-timer sound. Settings → Advanced can still load a program file. That picker is not on the first screen.
+Logs that already live in Brave do not move themselves onto a Home Screen icon. In Brave, reload the tab once after this update, open Settings → Backup & transfer, and tap Copy backup. Then open the home-screen icon, which starts on Backup & transfer when it has no logs, and tap Paste backup. If paste is blocked, long-press the box and paste. Download backup still saves a JSON file, and Restore backup merges that file in. Imports never replace existing logs.
+
+Settings has export (CSV and a JSON backup), restore, and units. Settings → Advanced can still load a program file. That picker is not on the first screen.
 
 CSV columns: `date, week, day, workout, exercise, set, weight, reps, completed_day`.
-
-The rest timer rings while the app is open. An iPhone Home Screen web app cannot vibrate, and it will not reliably notify you if you leave or lock the phone.
 
 ## Privacy
 
