@@ -9,15 +9,24 @@ import {
   buildCsv,
   buildEntries,
   classifyExercise,
+  clusterSplit,
+  dropExtraCount,
   emptyLogs,
   entryFlag,
+  entryWorkout,
+  estimated1RM,
   findPrevious,
   historySeries,
+  isRestPauseLine,
+  leadingNumber,
+  mergeLogs,
+  mergeSummary,
   isRestEntry,
   isoDate,
   migrateLogs,
   nextUp,
   normalizeName,
+  parseCsv,
   parseHash,
   parseNotes,
   parseRest,
@@ -25,8 +34,13 @@ import {
   prescribedSets,
   repForSet,
   setCompleted,
+  setLine,
+  setLoggedPart,
   setLoggedSet,
+  setPerformedName,
   setSessionDate,
+  stepReps,
+  stepWeight,
   validateProgram,
 } from '../site/model.js';
 
@@ -250,6 +264,248 @@ test('the install hash keeps the key beside the route', () => {
   assert.equal(parseHash('#k=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ&/day/1/2').route, '/day/1/2');
   assert.equal(parseHash('#/settings').key, '');
   assert.equal(parseHash('#/settings').route, '/settings');
+});
+
+test('free text is stored exactly and math uses a leading number or skips', () => {
+  const logs = emptyLogs();
+  const entry = buildEntries(sample)[0];
+  setLoggedSet(logs, entry, 'Sample Exercise A', 0, 'weight', 'BW+25');
+  setLoggedSet(logs, entry, 'Sample Exercise A', 0, 'reps', '12/10');
+  setLoggedSet(logs, entry, 'Sample Exercise A', 1, 'weight', '135+chains');
+  setLoggedSet(logs, entry, 'Sample Exercise A', 1, 'reps', '8-10');
+  const sets = logs.sessions['1-1'].exercises['sample exercise a'].sets;
+  assert.equal(sets[0].weight, 'BW+25');
+  assert.equal(sets[0].reps, '12/10');
+  assert.equal(sets[1].weight, '135+chains');
+  assert.equal(sets[1].reps, '8-10');
+  assert.equal(leadingNumber('BW'), null);
+  assert.equal(leadingNumber('25s').value, 25);
+  assert.equal(leadingNumber('BW+25'), null);
+  assert.equal(stepWeight('135+chains', 2.5, ''), '137.5+chains');
+  assert.equal(stepWeight('BW', 2.5, ''), 'BW');
+  assert.equal(stepWeight('', 2.5, ''), '2.5');
+  assert.equal(stepReps('8-10', 1, ''), '9-10');
+  assert.equal(stepReps('12/10', -1, ''), '11/10');
+  assert.equal(estimated1RM('BW', '10'), null);
+  assert.ok(estimated1RM('135+chains', '8') > 135);
+  const csv = buildCsv(buildEntries(sample), logs);
+  assert.match(csv, /BW\+25/);
+  assert.match(csv, /12\/10/);
+  assert.match(csv, /135\+chains/);
+  assert.match(csv, /8-10/);
+});
+
+test('last time stays on the same workout type and history still sees every day', () => {
+  const program = {
+    source: 'FAKE',
+    schedule: [],
+    days: [1, 2, 4].map((day) => ({
+      week: 1,
+      day,
+      dayOfWeek: 'Monday',
+      workout: day === 2 ? 'Push 2' : 'Push 1',
+      titlePrinted: day === 2 ? 'Push 2' : 'Push 1',
+      isRest: false,
+      exercises: [{ name: 'Bench', sets: 1, reps: ['5'], tempo: null, rest: null, notes: 'Can Substitute W/ Dumbbell Bench' }],
+    })).concat([{
+      week: 2,
+      day: 1,
+      dayOfWeek: 'Monday',
+      workout: 'Push 1',
+      titlePrinted: 'Push 1',
+      isRest: false,
+      exercises: [{ name: 'Bench', sets: 1, reps: ['5'], tempo: null, rest: null, notes: null }],
+    }, {
+      week: 2,
+      day: 2,
+      dayOfWeek: 'Tuesday',
+      workout: 'Push 2',
+      titlePrinted: 'Push 2',
+      isRest: false,
+      exercises: [{ name: 'Bench', sets: 1, reps: ['5'], tempo: null, rest: null, notes: null }],
+    }]),
+    deload: { title: 'Deload', paragraphs: ['Rest.'] },
+    glossary: [],
+  };
+  const entries = buildEntries(program);
+  const logs = emptyLogs();
+  const push1a = entries.find((entry) => entry.week === 1 && entry.day === 1);
+  const push2 = entries.find((entry) => entry.week === 1 && entry.day === 2);
+  const push1b = entries.find((entry) => entry.week === 1 && entry.day === 4);
+  const laterPush1 = entries.find((entry) => entry.week === 2 && entry.day === 1);
+  setLoggedSet(logs, push1a, 'Bench', 0, 'weight', '100', 1_000);
+  setLoggedSet(logs, push1a, 'Bench', 0, 'reps', '5', 1_000);
+  setSessionDate(logs, push1a, '2026-11-01');
+  setLoggedSet(logs, push2, 'Bench', 0, 'weight', '200', 2_000);
+  setLoggedSet(logs, push2, 'Bench', 0, 'reps', '3', 2_000);
+  setSessionDate(logs, push2, '2026-11-05');
+  setPerformedName(logs, push2, 'Bench', 'Dumbbell Bench');
+  setLoggedSet(logs, push1b, 'Bench', 0, 'weight', '110', 3_000);
+  setLoggedSet(logs, push1b, 'Bench', 0, 'reps', '5', 3_000);
+  setSessionDate(logs, push1b, '2026-11-03');
+
+  const same = findPrevious(logs, laterPush1, 'Bench', { workout: entryWorkout(laterPush1), entries });
+  assert.equal(same.sets[0].weight, '110');
+  assert.equal(same.date, '2026-11-03');
+  assert.equal(same.workout, 'Push 1');
+  const other = findPrevious(logs, laterPush1, 'Dumbbell Bench', { workout: 'Push 2', entries });
+  assert.equal(other.sets[0].weight, '200');
+  assert.equal(findPrevious(logs, laterPush1, 'Dumbbell Bench', { workout: 'Push 1', entries }), null);
+
+  setSessionDate(logs, push2, '2026-10-01');
+  const afterBackdate = findPrevious(logs, push2, 'Dumbbell Bench', { workout: 'Push 2', entries });
+  assert.equal(afterBackdate, null);
+  const push1After = findPrevious(logs, laterPush1, 'Bench', { workout: 'Push 1', entries });
+  assert.equal(push1After.sets[0].weight, '110');
+  assert.equal(historySeries(logs, 'Bench').length, 2);
+  assert.equal(bestEffort(logs, 'Bench').weight, '110');
+});
+
+test('merge adds sessions and skips exact duplicate sets', () => {
+  const current = {
+    sessions: {
+      '1-1': {
+        week: 1,
+        day: 1,
+        date: '2026-10-01',
+        startedAt: 10,
+        completed: true,
+        exercises: {
+          'bench': { name: 'Bench', sets: [{ weight: '100', reps: '5', unit: 'lb' }] },
+        },
+      },
+    },
+  };
+  const incoming = {
+    sessions: {
+      '1-1': {
+        week: 1,
+        day: 1,
+        date: '2026-10-01',
+        startedAt: 10,
+        completed: true,
+        exercises: {
+          'bench': { name: 'Bench', sets: [{ weight: '100', reps: '5' }, { weight: 'BW+25', reps: '8' }] },
+        },
+      },
+      '1-2': {
+        week: 1,
+        day: 2,
+        date: '2026-10-03',
+        startedAt: 20,
+        completed: false,
+        exercises: {
+          'bench': { name: 'Bench', sets: [{ weight: '200', reps: '3' }] },
+        },
+      },
+    },
+  };
+  const first = mergeLogs(current, incoming);
+  assert.equal(first.addedSessions, 1);
+  assert.equal(first.addedSets, 1);
+  assert.equal(first.logs.sessions['1-1'].exercises.bench.sets[0].weight, '100');
+  assert.equal(first.logs.sessions['1-1'].exercises.bench.sets[1].weight, 'BW+25');
+  assert.equal(first.logs.sessions['1-2'].exercises.bench.sets[0].weight, '200');
+  const second = mergeLogs(first.logs, incoming);
+  assert.equal(second.addedSessions, 0);
+  assert.equal(second.addedSets, 0);
+  assert.equal(second.logs.sessions['1-1'].exercises.bench.sets.length, 2);
+  assert.match(mergeSummary(second), /Added 0 sessions, skipped/);
+  assert.deepEqual(second.logs.sessions['1-1'].exercises.bench.sets.map((set) => set.weight), ['100', 'BW+25']);
+});
+
+test('double and triple drop rows follow the reps line only', () => {
+  const exercise = {
+    name: 'Press',
+    sets: 4,
+    reps: ['Set 1: 12-15', 'Set 2: 12-15 Double Drop Set', 'Set 3: 8'],
+    notes: 'Drop Set somewhere in the notes',
+  };
+  assert.equal(dropExtraCount(setLine(exercise, 0)), 0);
+  assert.equal(dropExtraCount(setLine(exercise, 1)), 2);
+  assert.equal(dropExtraCount(setLine(exercise, 2)), 0);
+  assert.equal(setLine(exercise, 3), '');
+  assert.equal(dropExtraCount('Set 1: 10 Triple Drop Set'), 3);
+  assert.equal(dropExtraCount('DBL Drop Set'), 2);
+  assert.equal(dropExtraCount('Drop Set'), 0);
+});
+
+test('rest pause matches reps lines and not a do-not note', () => {
+  assert.equal(isRestPauseLine('Set 2: 16 Rest Pause'), true);
+  assert.equal(isRestPauseLine('Set 2: 12-16 RP'), true);
+  assert.equal(isRestPauseLine('16 Rest Pause'), true);
+  assert.equal(isRestPauseLine('Do Not Rest Pause the warm-up'), false);
+  assert.equal(isRestPauseLine('6x4 Cluster'), false);
+  assert.equal(isRestPauseLine('Set 1: 10'), false);
+});
+
+test('6x4 cluster lines split into six rows and round-trip with drops and pauses', () => {
+  assert.deepEqual(clusterSplit('Set 2: 6x4 Cluster'), { count: 6, reps: '4' });
+  assert.deepEqual(clusterSplit('6x4 Cluster Set'), { count: 6, reps: '4' });
+  assert.deepEqual(clusterSplit('6 × 4 Cluster Set'), { count: 6, reps: '4' });
+  assert.equal(clusterSplit('Set 1: 12-15'), null);
+  const entry = { week: 1, day: 1, workout: 'Push 1' };
+  const later = { week: 2, day: 1, workout: 'Push 1' };
+  const logs = emptyLogs();
+  setLoggedSet(logs, entry, 'Move', 1, 'weight', '135', 1_000);
+  setLoggedSet(logs, entry, 'Move', 1, 'reps', '10', 1_000);
+  setLoggedPart(logs, entry, 'Move', 1, 'pause', 0, 'reps', '6', 1_000);
+  setLoggedPart(logs, entry, 'Move', 1, 'drop', 0, 'weight', '95', 1_000);
+  setLoggedPart(logs, entry, 'Move', 1, 'drop', 0, 'reps', '8', 1_000);
+  setLoggedPart(logs, entry, 'Move', 1, 'drop', 1, 'weight', '75', 1_000);
+  setLoggedPart(logs, entry, 'Move', 1, 'drop', 1, 'reps', '6', 1_000);
+  for (let i = 0; i < 6; i += 1) {
+    setLoggedPart(logs, entry, 'Move', 2, 'cluster', i, 'weight', String(100 - i), 1_000);
+    setLoggedPart(logs, entry, 'Move', 2, 'cluster', i, 'reps', '4', 1_000);
+  }
+  setSessionDate(logs, entry, '2026-11-01');
+  const programEntries = [
+    { week: 1, day: 1, source: 'day', record: { workout: 'Push 1' } },
+    { week: 2, day: 1, source: 'day', record: { workout: 'Push 1' } },
+  ];
+  const previous = findPrevious(logs, later, 'Move', { workout: 'Push 1', entries: programEntries });
+  assert.equal(previous.sets[1].pauses[0], '6');
+  assert.equal(previous.sets[1].drops[1].weight, '75');
+  assert.equal(previous.sets[2].cluster[5].weight, '95');
+  const best = bestEffort(logs, 'Move');
+  assert.equal(best.reps, '10');
+  assert.notEqual(best.reps, '6');
+  const csv = buildCsv([
+    { week: 1, day: 1, source: 'day', record: { workout: 'Push 1', exercises: [{ name: 'Move' }] } },
+  ], logs);
+  assert.match(csv, /2 pause 1/);
+  assert.match(csv, /,6,/);
+  assert.match(csv, /2 drop 2/);
+  assert.match(csv, /3 cluster 6/);
+  const restored = parseCsv(csv);
+  const set = restored.sessions['1-1'].exercises.move.sets[1];
+  assert.equal(set.weight, '135');
+  assert.equal(set.reps, '10');
+  assert.deepEqual(set.pauses, ['6']);
+  assert.equal(set.drops[0].weight, '95');
+  assert.equal(set.drops[1].reps, '6');
+  assert.equal(restored.sessions['1-1'].exercises.move.sets[2].cluster[0].weight, '100');
+  assert.equal(restored.sessions['1-1'].exercises.move.sets[2].cluster[5].reps, '4');
+  const scoreLogs = emptyLogs();
+  setLoggedSet(scoreLogs, entry, 'Score', 0, 'weight', '100', 2_000);
+  setLoggedSet(scoreLogs, entry, 'Score', 0, 'reps', '5', 2_000);
+  setLoggedPart(scoreLogs, entry, 'Score', 0, 'pause', 0, 'reps', '20', 2_000);
+  setLoggedPart(scoreLogs, entry, 'Score', 0, 'drop', 0, 'weight', '400', 2_000);
+  setLoggedPart(scoreLogs, entry, 'Score', 0, 'drop', 0, 'reps', '10', 2_000);
+  setLoggedPart(scoreLogs, entry, 'Score', 0, 'cluster', 0, 'weight', '180', 2_000);
+  setLoggedPart(scoreLogs, entry, 'Score', 0, 'cluster', 0, 'reps', '5', 2_000);
+  setLoggedPart(scoreLogs, entry, 'Score', 0, 'cluster', 1, 'weight', '200', 2_000);
+  setLoggedPart(scoreLogs, entry, 'Score', 0, 'cluster', 1, 'reps', '5', 2_000);
+  setSessionDate(scoreLogs, entry, '2026-11-02');
+  const scored = bestEffort(scoreLogs, 'Score');
+  assert.equal(scored.weight, '200');
+  assert.equal(scored.reps, '5');
+  const legacy = { sessions: { '1-1': { week: 1, day: 1, date: '2026-09-01', startedAt: 1, exercises: { move: { name: 'Move', sets: [{ weight: '100', reps: '8' }] } } } } };
+  const migrated = migrateLogs(legacy);
+  assert.equal(migrated.sessions['1-1'].exercises.move.sets[0].weight, '100');
+  assert.equal(migrated.sessions['1-1'].exercises.move.sets[0].pauses, undefined);
+  assert.equal(migrated.sessions['1-1'].exercises.move.sets[0].drops, undefined);
+  assert.equal(migrated.sessions['1-1'].exercises.move.sets[0].cluster, undefined);
 });
 
 test('validation rejects a program with no days and tolerates extra fields', () => {

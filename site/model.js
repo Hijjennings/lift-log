@@ -193,12 +193,53 @@ export function repForSet(exercise, index) {
   return '';
 }
 
+/** The reps entry for this set index. A repeated single range is not a new line. */
+export function setLine(exercise, index) {
+  const reps = repsArray(exercise);
+  if (index < 0 || index >= reps.length) return '';
+  return reps[index];
+}
+
+export function clusterSplit(line) {
+  const text = cleanText(line);
+  if (!text) return null;
+  const match = text.match(/(\d+)\s*[xX×]\s*(\d+)/);
+  if (!match) return null;
+  const count = Number(match[1]);
+  const each = Number(match[2]);
+  if (!Number.isInteger(count) || count < 1 || count > 20 || !Number.isInteger(each) || each < 1) return null;
+  return { count, reps: String(each) };
+}
+
+export function dropExtraCount(line) {
+  const text = cleanText(line);
+  if (!text) return 0;
+  if (/triple\s+drop\s+set/i.test(text)) return 3;
+  if (/double\s+drop\s+set/i.test(text) || /\bdbl\s+drop\s+set/i.test(text)) return 2;
+  return 0;
+}
+
+export function isRestPauseLine(line) {
+  const text = cleanText(line);
+  if (!text || /do\s+not\s+rest[\s-]*pause/i.test(text)) return false;
+  if (/rest[\s-]*pause/i.test(text)) return true;
+  return /\bRP$/i.test(text);
+}
+
 export function visibleSetCount(exercise, loggedLength) {
   return Math.max(prescribedSets(exercise), loggedLength || 0);
 }
 
+function childFilled(row) {
+  return cleanText(row?.weight) !== '' || cleanText(row?.reps) !== '';
+}
+
 function filledSet(set) {
-  return cleanText(set?.weight) !== '' || cleanText(set?.reps) !== '';
+  if (cleanText(set?.weight) !== '' || cleanText(set?.reps) !== '') return true;
+  if ((set?.pauses || []).some((item) => cleanText(item) !== '')) return true;
+  if ((set?.drops || []).some(childFilled)) return true;
+  if ((set?.cluster || []).some(childFilled)) return true;
+  return false;
 }
 
 export function ensureSession(logs, entry) {
@@ -230,19 +271,28 @@ export function formatDisplayDate(iso) {
   return `${month} ${Number(match[3])}, ${match[1]}`;
 }
 
+/** Keep free text such as BW, 25s, 8-10, 135+chains. Cap only for storage size. */
+export function storeText(raw) {
+  return String(raw ?? '').slice(0, 120);
+}
+
 export function sanitizeWeight(raw) {
-  let value = String(raw ?? '').replace(/[^\d.]/g, '');
-  const dot = value.indexOf('.');
-  if (dot !== -1) {
-    value = value.slice(0, dot + 1) + value.slice(dot + 1).replace(/\./g, '');
-    const [whole, fraction = ''] = value.split('.');
-    value = `${whole}.${fraction.slice(0, 2)}`;
-  }
-  return value.slice(0, 8);
+  return storeText(raw);
 }
 
 export function sanitizeReps(raw) {
-  return String(raw ?? '').replace(/\D/g, '').slice(0, 4);
+  return storeText(raw);
+}
+
+/** Leading number, if the text starts with one. BW+25 and chains have none. */
+export function leadingNumber(raw) {
+  const text = String(raw ?? '');
+  const match = /^\s*(\d+(?:\.\d+)?)/.exec(text);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  const end = match.index + match[0].length;
+  return { value, start: end - match[1].length, end, raw: match[1] };
 }
 
 export function formatNumber(value) {
@@ -252,19 +302,27 @@ export function formatNumber(value) {
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
+function stepField(current, delta, placeholder, reps) {
+  const typed = String(current ?? '');
+  const blank = cleanText(typed) === '';
+  const source = blank ? String(placeholder ?? '') : typed;
+  const lead = leadingNumber(source);
+  if (!lead) {
+    if (cleanText(source) !== '') return typed;
+    const next = Math.max(0, delta);
+    return reps ? String(Math.round(next)) : formatNumber(next);
+  }
+  const next = Math.max(0, lead.value + delta);
+  const formatted = reps ? String(Math.round(next)) : formatNumber(next);
+  return `${source.slice(0, lead.start)}${formatted}${source.slice(lead.end)}`;
+}
+
 export function stepWeight(current, delta, placeholder) {
-  const typed = cleanText(current);
-  const source = typed === '' ? cleanText(placeholder) : typed;
-  const base = source === '' || !Number.isFinite(Number(source)) ? 0 : Number(source);
-  return formatNumber(Math.max(0, base + delta));
+  return stepField(current, delta, placeholder, false);
 }
 
 export function stepReps(current, delta, placeholder) {
-  const typed = cleanText(current);
-  const source = typed === '' ? cleanText(placeholder) : typed;
-  const parsed = parseInt(source, 10);
-  const base = source === '' || !Number.isFinite(parsed) ? 0 : parsed;
-  return String(Math.max(0, base + delta));
+  return stepField(current, delta, placeholder, true);
 }
 
 function touchLogged(session, now) {
@@ -283,14 +341,56 @@ export function setLoggedSet(logs, entry, exerciseName, setIndex, field, value, 
   }
   const exercise = session.exercises[key];
   while (exercise.sets.length <= setIndex) exercise.sets.push({ weight: '', reps: '' });
+  const raw = String(value ?? '');
   if (field === 'weight') {
-    exercise.sets[setIndex].weight = sanitizeWeight(value);
+    exercise.sets[setIndex].weight = raw;
     exercise.sets[setIndex].unit = unit === 'kg' ? 'kg' : 'lb';
   }
-  if (field === 'reps') exercise.sets[setIndex].reps = sanitizeReps(value);
-  if (field === 'rpe') exercise.sets[setIndex].rpe = sanitizeRpe(value);
+  if (field === 'reps') exercise.sets[setIndex].reps = raw;
+  if (field === 'rpe') exercise.sets[setIndex].rpe = raw;
   touchLogged(session, now);
   return session;
+}
+
+function ensureLoggedSet(logs, entry, exerciseName, setIndex) {
+  const session = ensureSession(logs, entry);
+  const key = normalizeName(exerciseName);
+  if (!session.exercises[key]) session.exercises[key] = { name: displayName(exerciseName), sets: [] };
+  const exercise = session.exercises[key];
+  while (exercise.sets.length <= setIndex) exercise.sets.push({ weight: '', reps: '' });
+  return { session, set: exercise.sets[setIndex] };
+}
+
+/** Additive child rows. Missing arrays on old sets stay missing until a value is written. */
+export function setLoggedPart(logs, entry, exerciseName, setIndex, part, partIndex, field, value, now = Date.now(), unit = 'lb') {
+  const { session, set } = ensureLoggedSet(logs, entry, exerciseName, setIndex);
+  const raw = String(value ?? '');
+  const index = Number(partIndex);
+  if (part === 'pause') {
+    if (!Array.isArray(set.pauses)) set.pauses = [];
+    while (set.pauses.length <= index) set.pauses.push('');
+    set.pauses[index] = raw;
+  } else if (part === 'drop' || part === 'cluster') {
+    const key = part === 'drop' ? 'drops' : 'cluster';
+    if (!Array.isArray(set[key])) set[key] = [];
+    while (set[key].length <= index) set[key].push({ weight: '', reps: '' });
+    if (field === 'weight') {
+      set[key][index].weight = raw;
+      set[key][index].unit = unit === 'kg' ? 'kg' : 'lb';
+    } else if (field === 'reps') set[key][index].reps = raw;
+  }
+  touchLogged(session, now);
+  return session;
+}
+
+export function addPauseBox(logs, entry, exerciseName, setIndex) {
+  const { session, set } = ensureLoggedSet(logs, entry, exerciseName, setIndex);
+  const current = Array.isArray(set.pauses) ? set.pauses.length : 0;
+  const next = Math.max(current, 1) + 1;
+  if (!Array.isArray(set.pauses)) set.pauses = [];
+  while (set.pauses.length < next) set.pauses.push('');
+  touchLogged(session, Date.now());
+  return set.pauses.length;
 }
 
 export function sanitizeRpe(raw) {
@@ -344,21 +444,35 @@ export function performedDate(session) {
   return '';
 }
 
+export function normalizeWorkout(value) {
+  return cleanText(value).toLowerCase().replace(/\s+/g, ' ');
+}
+
+function workoutOfSession(session, entries) {
+  if (typeof session?.workout === 'string' && cleanText(session.workout)) return cleanText(session.workout);
+  const match = (entries || []).find((item) => item.week === session.week && item.day === session.day);
+  return match ? entryWorkout(match) : '';
+}
+
 /**
  * Most recent other session of this exercise by the date it was performed.
- * Program order and the time the row was typed do not decide "last time".
+ * Pass options.workout (Push 1, Push 2, …) to stay on that program workout.
  * A back-dated session counts. A session dated after the one on screen does not.
  * Same-day ties break on startedAt, then program position.
  */
-export function findPrevious(logs, entry, exerciseName) {
+export function findPrevious(logs, entry, exerciseName, options = {}) {
   const target = normalizeName(exerciseName);
   if (!target || !entry) return null;
+  const wanted = options.workout ? normalizeWorkout(options.workout) : '';
+  const list = options.entries || [];
   const current = logs?.sessions?.[sessionId(entry)];
   const currentDate = current ? performedDate(current) : '';
   const currentStarted = current?.startedAt ?? null;
   let best = null;
   for (const session of Object.values(logs?.sessions || {})) {
     if (session.week === entry.week && session.day === entry.day) continue;
+    const sessionWorkout = workoutOfSession(session, list);
+    if (wanted && normalizeWorkout(sessionWorkout) !== wanted) continue;
     let exercise = null;
     for (const [key, item] of Object.entries(session.exercises || {})) {
       const name = normalizeName(item?.name) || key;
@@ -383,6 +497,7 @@ export function findPrevious(logs, entry, exerciseName) {
       date,
       week: session.week,
       day: session.day,
+      workout: sessionWorkout,
       name: exercise.name,
       sets: exercise.sets.map((set) => ({
         weight: String(set?.weight ?? ''),
@@ -390,6 +505,17 @@ export function findPrevious(logs, entry, exerciseName) {
         unit: set?.unit === 'kg' ? 'kg' : 'lb',
         rpe: String(set?.rpe ?? ''),
         drop: set?.drop === true,
+        pauses: Array.isArray(set?.pauses) ? set.pauses.map((item) => String(item ?? '')) : [],
+        drops: Array.isArray(set?.drops) ? set.drops.map((row) => ({
+          weight: String(row?.weight ?? ''),
+          reps: String(row?.reps ?? ''),
+          unit: row?.unit === 'kg' ? 'kg' : 'lb',
+        })) : [],
+        cluster: Array.isArray(set?.cluster) ? set.cluster.map((row) => ({
+          weight: String(row?.weight ?? ''),
+          reps: String(row?.reps ?? ''),
+          unit: row?.unit === 'kg' ? 'kg' : 'lb',
+        })) : [],
       })),
     };
     const better = !best
@@ -407,12 +533,19 @@ export function formatPerformed(set, displayUnit) {
   const unit = displayUnit === 'kg' || (!displayUnit && from === 'kg') ? 'kg' : 'lb';
   const weight = cleanText(set?.weight);
   const reps = cleanText(set?.reps);
-  const shown = weight ? (displayUnit && displayUnit !== from ? convertWeight(weight, from, displayUnit) : weight) : '';
+  const shown = weight
+    ? (displayUnit && displayUnit !== from ? convertWeight(weight, from, displayUnit) : weight)
+    : '';
   const label = unit === 'kg' ? 'kg' : 'lb';
-  if (shown && reps) return `${shown} ${label} × ${reps}`;
-  if (shown) return `${shown} ${label}`;
-  if (reps) return `${reps} reps`;
-  return '';
+  const numeric = shown && leadingNumber(shown) && leadingNumber(shown).end === shown.length;
+  const pauses = (Array.isArray(set?.pauses) ? set.pauses : []).map((item) => cleanText(item)).filter(Boolean);
+  let core = '';
+  if (shown && reps) core = numeric ? `${shown} ${label} × ${reps}` : `${shown} × ${reps}`;
+  else if (shown) core = numeric ? `${shown} ${label}` : shown;
+  else if (reps) core = `${reps} reps`;
+  if (core && pauses.length) return `${core} + ${pauses.join(' + ')}`;
+  if (pauses.length) return pauses.join(' + ');
+  return core;
 }
 
 function csvCell(value) {
@@ -431,17 +564,29 @@ function pushLoggedRows(lines, session, workout, orderedNames) {
     sets.forEach((set, index) => {
       if (!filledSet(set)) return;
       any = true;
-      lines.push([
-        date,
-        session.week,
-        session.day,
-        workout,
-        name,
-        index + 1,
-        set.weight ?? '',
-        set.reps ?? '',
-        completed,
-      ].map(csvCell).join(','));
+      const push = (setLabel, weight, reps) => {
+        lines.push([
+          date,
+          session.week,
+          session.day,
+          workout,
+          name,
+          setLabel,
+          weight ?? '',
+          reps ?? '',
+          completed,
+        ].map(csvCell).join(','));
+      };
+      if (cleanText(set.weight) || cleanText(set.reps)) push(index + 1, set.weight, set.reps);
+      (set.pauses || []).forEach((pause, pauseIndex) => {
+        if (cleanText(pause)) push(`${index + 1} pause ${pauseIndex + 1}`, set.weight ?? '', pause);
+      });
+      (set.drops || []).forEach((row, dropIndex) => {
+        if (childFilled(row)) push(`${index + 1} drop ${dropIndex + 1}`, row.weight, row.reps);
+      });
+      (set.cluster || []).forEach((row, clusterIndex) => {
+        if (childFilled(row)) push(`${index + 1} cluster ${clusterIndex + 1}`, row.weight, row.reps);
+      });
     });
   };
   for (const name of orderedNames) {
@@ -548,12 +693,13 @@ export function weightStep(unit) {
 export function convertWeight(value, fromUnit, toUnit) {
   const from = fromUnit === 'kg' ? 'kg' : 'lb';
   const to = toUnit === 'kg' ? 'kg' : 'lb';
-  const text = cleanText(value);
-  if (!text || !Number.isFinite(Number(text))) return '';
-  if (from === to) return formatNumber(Number(text));
-  const pounds = from === 'kg' ? Number(text) * LB_PER_KG : Number(text);
+  const text = String(value ?? '');
+  const lead = leadingNumber(text);
+  if (!lead) return cleanText(text) ? text : '';
+  if (from === to) return text;
+  const pounds = from === 'kg' ? lead.value * LB_PER_KG : lead.value;
   const out = to === 'kg' ? pounds / LB_PER_KG : pounds;
-  return formatNumber(out);
+  return `${text.slice(0, lead.start)}${formatNumber(out)}${text.slice(lead.end)}`;
 }
 
 export function displayWeight(set, unit) {
@@ -680,10 +826,10 @@ export function platePlan(weight, unit = 'lb') {
 }
 
 export function estimated1RM(weight, reps) {
-  const pounds = Number(weight);
-  const count = Number(reps);
-  if (!Number.isFinite(pounds) || pounds <= 0) return null;
-  if (!Number.isFinite(count) || count < 1 || count > 12) return null;
+  const pounds = leadingNumber(weight)?.value;
+  const count = leadingNumber(reps)?.value;
+  if (pounds == null || pounds <= 0) return null;
+  if (count == null || count < 1 || count > 12) return null;
   if (count === 1) return pounds;
   return pounds * (1 + count / 30);
 }
@@ -751,11 +897,27 @@ export function applySame(logs, entry, exerciseName, previous, unit = 'lb', now 
   previous.sets.forEach((set, index) => {
     const weight = cleanText(set.weight);
     const reps = cleanText(set.reps);
-    if (!weight && !reps) return;
+    const hasChild = (set.pauses || []).some((item) => cleanText(item))
+      || (set.drops || []).some(childFilled)
+      || (set.cluster || []).some(childFilled);
+    if (!weight && !reps && !hasChild) return;
     if (weight) {
-      setLoggedSet(logs, entry, exerciseName, index, 'weight', convertWeight(weight, set.unit || 'lb', unit), now, unit);
+      const from = set.unit || 'lb';
+      const next = from === unit ? weight : convertWeight(weight, from, unit);
+      setLoggedSet(logs, entry, exerciseName, index, 'weight', next || weight, now, unit);
     }
     if (reps) setLoggedSet(logs, entry, exerciseName, index, 'reps', reps, now, unit);
+    (set.pauses || []).forEach((pause, pauseIndex) => {
+      setLoggedPart(logs, entry, exerciseName, index, 'pause', pauseIndex, 'reps', pause, now, unit);
+    });
+    (set.drops || []).forEach((row, dropIndex) => {
+      if (row.weight) setLoggedPart(logs, entry, exerciseName, index, 'drop', dropIndex, 'weight', row.weight, now, unit);
+      if (row.reps) setLoggedPart(logs, entry, exerciseName, index, 'drop', dropIndex, 'reps', row.reps, now, unit);
+    });
+    (set.cluster || []).forEach((row, clusterIndex) => {
+      if (row.weight) setLoggedPart(logs, entry, exerciseName, index, 'cluster', clusterIndex, 'weight', row.weight, now, unit);
+      if (row.reps) setLoggedPart(logs, entry, exerciseName, index, 'cluster', clusterIndex, 'reps', row.reps, now, unit);
+    });
     any = true;
   });
   return any;
@@ -778,18 +940,30 @@ export function historySeries(logs, exerciseName) {
         unit: set?.unit === 'kg' ? 'kg' : 'lb',
         rpe: String(set?.rpe ?? ''),
         drop: set?.drop === true,
+        pauses: Array.isArray(set?.pauses) ? set.pauses.map((item) => String(item ?? '')) : [],
+        cluster: Array.isArray(set?.cluster) ? set.cluster.map((row) => ({
+          weight: String(row?.weight ?? ''),
+          reps: String(row?.reps ?? ''),
+          unit: row?.unit === 'kg' ? 'kg' : 'lb',
+        })) : [],
         filled: filledSet(set),
       }));
       const working = sets.filter((set) => set.filled && !set.drop);
       if (!working.length) continue;
       let best = null;
-      for (const set of working) {
-        const estimate = estimated1RM(set.weight, set.reps);
-        const asPounds = estimate == null ? Number(convertWeight(set.weight, set.unit, 'lb')) : Number(convertWeight(estimate, set.unit, 'lb'));
-        if (!Number.isFinite(asPounds)) continue;
+      const consider = (weight, reps, unit) => {
+        const estimate = estimated1RM(weight, reps);
+        const asPounds = estimate == null
+          ? Number(convertWeight(weight, unit, 'lb'))
+          : Number(convertWeight(estimate, unit, 'lb'));
+        if (!Number.isFinite(asPounds)) return;
         if (!best || asPounds > best.score) {
-          best = { score: asPounds, e1rm: estimate, weight: set.weight, reps: set.reps, unit: set.unit };
+          best = { score: asPounds, e1rm: estimate, weight, reps, unit };
         }
+      };
+      for (const set of working) {
+        if (cleanText(set.weight) || cleanText(set.reps)) consider(set.weight, set.reps, set.unit);
+        for (const row of set.cluster || []) consider(row.weight, row.reps, row.unit || set.unit);
       }
       points.push({
         date,
@@ -814,6 +988,174 @@ export function bestEffort(logs, exerciseName) {
     }
   }
   return best;
+}
+
+function setIdentity(set) {
+  return JSON.stringify({
+    weight: String(set?.weight ?? ''),
+    reps: String(set?.reps ?? ''),
+    pauses: set?.pauses || [],
+    drops: set?.drops || [],
+    cluster: set?.cluster || [],
+  });
+}
+
+export function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let quoted = false;
+  const source = String(text || '').replace(/^\uFEFF/, '');
+  for (let i = 0; i < source.length; i += 1) {
+    const char = source[i];
+    if (quoted) {
+      if (char === '"' && source[i + 1] === '"') {
+        cell += '"';
+        i += 1;
+      } else if (char === '"') quoted = false;
+      else cell += char;
+    } else if (char === '"') quoted = true;
+    else if (char === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (char === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else if (char !== '\r') cell += char;
+  }
+  if (cell.length || row.length) {
+    row.push(cell);
+    rows.push(row);
+  }
+  const logs = emptyLogs();
+  rows.slice(1).forEach((columns) => {
+    if (columns.length < 9 || !columns[4]) return;
+    const week = Number(columns[1]);
+    const day = Number(columns[2]);
+    const label = String(columns[5] || '');
+    const match = /^(\d+)(?:\s+(pause|drop|cluster)\s+(\d+))?$/.exec(label);
+    if (!match) return;
+    const setIndex = Number(match[1]) - 1;
+    const entry = { week, day };
+    const session = ensureSession(logs, entry);
+    if (columns[0]) session.date = columns[0];
+    if (columns[8] === 'true') session.completed = true;
+    const key = normalizeName(columns[4]);
+    if (!session.exercises[key]) session.exercises[key] = { name: columns[4], sets: [] };
+    const exercise = session.exercises[key];
+    while (exercise.sets.length <= setIndex) exercise.sets.push({ weight: '', reps: '' });
+    const set = exercise.sets[setIndex];
+    const kind = match[2] || '';
+    const partIndex = match[3] ? Number(match[3]) - 1 : 0;
+    if (!kind) {
+      set.weight = columns[6] || '';
+      set.reps = columns[7] || '';
+    } else if (kind === 'pause') {
+      if (!Array.isArray(set.pauses)) set.pauses = [];
+      while (set.pauses.length <= partIndex) set.pauses.push('');
+      set.pauses[partIndex] = columns[7] || '';
+    } else {
+      const bucket = kind === 'drop' ? 'drops' : 'cluster';
+      if (!Array.isArray(set[bucket])) set[bucket] = [];
+      while (set[bucket].length <= partIndex) set[bucket].push({ weight: '', reps: '' });
+      set[bucket][partIndex].weight = columns[6] || '';
+      set[bucket][partIndex].reps = columns[7] || '';
+    }
+  });
+  return logs;
+}
+
+export function sessionCount(logs) {
+  return Object.values(logs?.sessions || {}).filter((session) => (
+    session?.completed === true
+    || Object.values(session?.exercises || {}).some((exercise) => (exercise?.sets || []).some(filledSet))
+  )).length;
+}
+
+export function latestLogDate(logs) {
+  let best = '';
+  for (const session of Object.values(logs?.sessions || {})) {
+    const date = performedDate(session);
+    if (date > best) best = date;
+  }
+  return best;
+}
+
+/**
+ * Add incoming sessions and sets. Never replace or delete what is already stored.
+ * The same weight and reps text on an existing session is a duplicate and is skipped.
+ */
+export function mergeLogs(current, incoming) {
+  const clone = structuredClone(migrateLogs(current).sessions);
+  const extra = migrateLogs(incoming);
+  let addedSessions = 0;
+  let skippedSessions = 0;
+  let addedSets = 0;
+  let skippedSets = 0;
+  for (const [id, incomingSession] of Object.entries(extra.sessions)) {
+    if (!incomingSession || typeof incomingSession !== 'object') continue;
+    if (!clone[id]) {
+      clone[id] = structuredClone(incomingSession);
+      addedSessions += 1;
+      continue;
+    }
+    const local = clone[id];
+    local.exercises = local.exercises && typeof local.exercises === 'object' ? local.exercises : {};
+    let addedHere = 0;
+    for (const [key, incomingExercise] of Object.entries(incomingSession.exercises || {})) {
+      if (!incomingExercise || typeof incomingExercise !== 'object') continue;
+      const nameKey = normalizeName(incomingExercise.name) || key;
+      const localKey = local.exercises[key]
+        ? key
+        : Object.keys(local.exercises).find((item) => (normalizeName(local.exercises[item]?.name) || item) === nameKey);
+      if (!localKey) {
+        local.exercises[key] = structuredClone(incomingExercise);
+        const count = (incomingExercise.sets || []).filter(filledSet).length;
+        addedSets += count;
+        addedHere += count;
+        continue;
+      }
+      const localExercise = local.exercises[localKey];
+      const sets = Array.isArray(localExercise.sets) ? localExercise.sets.map((set) => ({ ...set })) : [];
+      const seen = new Set(sets.filter(filledSet).map(setIdentity));
+      for (const set of incomingExercise.sets || []) {
+        if (!filledSet(set)) continue;
+        const identity = setIdentity(set);
+        if (seen.has(identity)) {
+          skippedSets += 1;
+          continue;
+        }
+        sets.push(structuredClone(set));
+        seen.add(identity);
+        addedSets += 1;
+        addedHere += 1;
+      }
+      localExercise.sets = sets;
+      if (!localExercise.note && incomingExercise.note) localExercise.note = incomingExercise.note;
+      if (!localExercise.name && incomingExercise.name) localExercise.name = incomingExercise.name;
+    }
+    if (!local.date && incomingSession.date) local.date = incomingSession.date;
+    if (!local.startedAt && incomingSession.startedAt) local.startedAt = incomingSession.startedAt;
+    if (!local.completed && incomingSession.completed) local.completed = true;
+    if (!local.note && incomingSession.note) local.note = incomingSession.note;
+    if (!local.workout && incomingSession.workout) local.workout = incomingSession.workout;
+    if (addedHere === 0) skippedSessions += 1;
+  }
+  return { logs: { sessions: clone }, addedSessions, skippedSessions, addedSets, skippedSets };
+}
+
+export function mergeSummary(result) {
+  const added = result.addedSets && result.addedSessions === 0
+    ? `Added ${result.addedSets} sets`
+    : result.addedSets
+      ? `Added ${result.addedSessions} sessions and ${result.addedSets} sets`
+      : `Added ${result.addedSessions} sessions`;
+  const skipped = result.skippedSets
+    ? `skipped ${result.skippedSessions} duplicates and ${result.skippedSets} duplicate sets`
+    : `skipped ${result.skippedSessions} duplicates`;
+  return `${added}, ${skipped}`;
 }
 
 export function parseHash(hash) {

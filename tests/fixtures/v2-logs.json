@@ -1,0 +1,35 @@
+{
+  "sessions": {
+    "1-1": {
+      "week": 1,
+      "day": 1,
+      "date": "2026-10-01",
+      "startedAt": 1727780000000,
+      "completed": true,
+      "exercises": {
+        "sample exercise a": {
+          "name": "Sample Exercise A",
+          "sets": [
+            { "weight": "185", "reps": "6", "unit": "lb" },
+            { "weight": "175", "reps": "8", "unit": "lb" }
+          ]
+        }
+      }
+    },
+    "1-2": {
+      "week": 1,
+      "day": 2,
+      "date": "2026-10-03",
+      "startedAt": 1727950000000,
+      "completed": false,
+      "exercises": {
+        "sample exercise a": {
+          "name": "Sample Exercise A",
+          "sets": [
+            { "weight": "190", "reps": "5", "unit": "lb" }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -15,7 +15,7 @@ export default defineConfig({
   projects: [
     {
       name: 'iphone',
-      use: { ...devices['iPhone 13'] },
+      use: { ...devices['iPhone 13'], viewport: { width: 375, height: 812 } },
     },
   ],
   webServer: {
