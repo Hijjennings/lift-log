@@ -1,5 +1,6 @@
 import * as model from './model.js';
-import { decryptProgram } from './crypto.js';
+import { decryptEnvelope, decryptProgram } from './crypto.js';
+import * as sync from './sync.js';
 
 const PROGRAM_KEY = 'liftlog.program.v1';
 const LOGS_KEY = 'liftlog.logs.v1';
@@ -26,10 +27,19 @@ const state = {
   transferSummary: '',
   showTransferBox: false,
   transferDraft: '',
+  syncConfig: null,
+  syncNotice: '',
+  restoreNotice: '',
+  lastBackupAt: '',
+  cloudBusy: false,
 };
 let shownRoute = '';
 let lastFocused = '';
 let bootedAt = 0;
+let syncTimer = 0;
+let syncing = false;
+let restoredFromCloud = false;
+let toastTimer = 0;
 
 function readStored(key) {
   try {
@@ -102,6 +112,7 @@ function loadStored() {
     if (typeof prefs.sound === 'boolean') state.prefs.sound = prefs.sound;
     if (typeof prefs.notify === 'boolean') state.prefs.notify = prefs.notify;
   }
+  state.lastBackupAt = sync.readLastBackup(localStorage);
 }
 
 function entries() {
@@ -210,6 +221,189 @@ function remember() {
   const save = document.getElementById('save-state');
   if (save) save.textContent = 'Saved';
   return true;
+}
+
+function githubApiBase() {
+  return window.__LIFTLOG_GITHUB_API__ || sync.DEFAULT_API;
+}
+
+function showToast(message) {
+  const toast = document.getElementById('sync-toast');
+  if (!toast || !message) return;
+  toast.hidden = false;
+  toast.textContent = message;
+  document.body.classList.add('toast-open');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toast.hidden = true;
+    document.body.classList.remove('toast-open');
+  }, 3200);
+}
+
+function cloudConfigured() {
+  return Boolean(state.syncConfig);
+}
+
+function markPendingSync() {
+  sync.writePending(localStorage, true);
+}
+
+function sessionCompleted(entry) {
+  return Boolean(entry && state.logs.sessions[model.sessionId(entry)]?.completed);
+}
+
+function backupLabel(entry) {
+  if (!entry) return sync.formatBackupMessage(null, model.isoDate());
+  return sync.formatBackupMessage({
+    week: entry.week,
+    day: entry.day,
+    workout: model.entryWorkout(entry),
+  });
+}
+
+function applyPrefs(prefs) {
+  if (!prefs || typeof prefs !== 'object') return;
+  if (prefs.unit === 'kg' || prefs.unit === 'lb') state.prefs.unit = prefs.unit;
+  if (typeof prefs.rpe === 'boolean') state.prefs.rpe = prefs.rpe;
+  if (typeof prefs.sound === 'boolean') state.prefs.sound = prefs.sound;
+  if (typeof prefs.notify === 'boolean') state.prefs.notify = prefs.notify;
+}
+
+async function loadSyncEnvelope() {
+  const injected = window.__LIFTLOG_SYNC_ENVELOPE__;
+  if (injected && typeof injected === 'object' && injected.ct) return injected;
+  try {
+    const response = await fetch('./sync.enc.json');
+    if (!response.ok) return null;
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+async function loadSyncConfig() {
+  state.syncConfig = null;
+  if (!state.key) return;
+  const envelope = await loadSyncEnvelope();
+  if (!envelope) return;
+  try {
+    const raw = await decryptEnvelope(envelope, state.key);
+    state.syncConfig = sync.validateSyncConfig(raw);
+  } catch {
+    state.syncConfig = null;
+  }
+}
+
+async function restoreFromCloud({ silent } = {}) {
+  if (!cloudConfigured() || !navigator.onLine) return { restored: 0, merged: false };
+  try {
+    const remote = await sync.downloadRemote(state.syncConfig, {
+      apiBase: githubApiBase(),
+      key: state.key,
+    });
+    const remoteCount = model.sessionCount(remote.backup?.logs);
+    if (!remote.backup || remoteCount === 0) return { restored: 0, merged: false };
+    const localCount = model.sessionCount(state.logs);
+    if (localCount === 0) {
+      state.logs = model.migrateLogs(remote.backup.logs);
+      if (!state.program && remote.backup.program) {
+        try {
+          model.validateProgram(remote.backup.program);
+          state.program = remote.backup.program;
+        } catch {
+          /* keep the unlocked program */
+        }
+      }
+      applyPrefs(remote.backup.prefs);
+      persist();
+      restoredFromCloud = true;
+      const notice = `Restored ${remoteCount} sessions from cloud backup`;
+      state.restoreNotice = notice;
+      if (!silent) showToast(notice);
+      return { restored: remoteCount, merged: false };
+    }
+    const merged = sync.mergeCloudLogs(state.logs, remote.backup.logs);
+    const before = JSON.stringify(state.logs);
+    state.logs = merged.logs;
+    if (JSON.stringify(state.logs) !== before) {
+      persist();
+      return { restored: 0, merged: true };
+    }
+    return { restored: 0, merged: false };
+  } catch {
+    return { restored: 0, merged: false };
+  }
+}
+
+async function runCloudSync({ entry, toast, manual } = {}) {
+  if (!cloudConfigured()) return { ok: false, skipped: true };
+  if (syncing) {
+    markPendingSync();
+    return { ok: false, queued: true };
+  }
+  if (!navigator.onLine) {
+    markPendingSync();
+    if (toast) showToast('Saved on phone · will back up when online');
+    if (state.ready && currentRoute().name === 'transfer') render();
+    return { ok: false, offline: true };
+  }
+  syncing = true;
+  state.cloudBusy = true;
+  try {
+    const result = await sync.pushBackup({
+      config: state.syncConfig,
+      program: state.program,
+      logs: state.logs,
+      prefs: state.prefs,
+      key: state.key,
+      message: backupLabel(entry),
+      apiBase: githubApiBase(),
+    });
+    if (result.skippedEmpty) {
+      sync.writePending(localStorage, false);
+      return result;
+    }
+    if (result.logs) {
+      const merged = sync.mergeCloudLogs(state.logs, result.logs);
+      state.logs = merged.logs;
+      persist();
+    }
+    const stamp = new Date().toISOString();
+    state.lastBackupAt = stamp;
+    sync.writeLastBackup(localStorage, stamp);
+    sync.writePending(localStorage, false);
+    state.syncNotice = 'Backed up ✓';
+    if (toast) showToast('Backed up ✓');
+    if (state.ready && (manual || currentRoute().name === 'transfer' || currentRoute().name === 'settings')) render();
+    return result;
+  } catch {
+    markPendingSync();
+    if (toast) showToast(navigator.onLine ? 'Saved on phone · will back up when online' : 'Saved on phone · will back up when online');
+    if (state.ready && currentRoute().name === 'transfer') render();
+    return { ok: false };
+  } finally {
+    syncing = false;
+    state.cloudBusy = false;
+  }
+}
+
+function scheduleCloudSync(entry) {
+  if (!cloudConfigured()) return;
+  markPendingSync();
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => {
+    runCloudSync({ entry, toast: false });
+  }, 700);
+}
+
+function retryPendingSync() {
+  if (!cloudConfigured()) return;
+  if (!sync.readPending(localStorage)) return;
+  runCloudSync({ toast: true });
+}
+
+function maybeSyncCompletedEdit(entry) {
+  if (sessionCompleted(entry)) scheduleCloudSync(entry);
 }
 
 function isStandalone() {
@@ -786,6 +980,36 @@ function logLine() {
   return `Logs on this device: ${count} sessions, last on ${when}`;
 }
 
+function cloudBackupSection() {
+  const status = sync.cloudStatus({
+    configured: cloudConfigured(),
+    online: navigator.onLine !== false,
+  });
+  const last = state.lastBackupAt
+    ? `Last backup ${model.formatDisplayDate(state.lastBackupAt.slice(0, 10)) || state.lastBackupAt}`
+    : 'No cloud backup yet';
+  const pending = sync.readPending(localStorage) ? 'A backup is waiting to send.' : '';
+  return h('section', { class: 'card stack', 'data-testid': 'cloud-backup' }, [
+    h('h2', {}, 'Cloud Backup'),
+    h('p', { 'data-testid': 'cloud-status' }, status),
+    h('p', { class: 'small muted', 'data-testid': 'cloud-last' }, last),
+    pending ? h('p', { class: 'small muted', 'data-testid': 'cloud-pending' }, pending) : null,
+    state.syncNotice ? h('p', { class: 'small', 'data-testid': 'cloud-notice' }, state.syncNotice) : null,
+    h('button', {
+      class: 'btn primary wide',
+      type: 'button',
+      'data-action': 'backup-now',
+      disabled: !cloudConfigured() || state.cloudBusy,
+    }, 'Back up now'),
+    h('button', {
+      class: 'btn wide',
+      type: 'button',
+      'data-action': 'restore-cloud',
+      disabled: !cloudConfigured() || state.cloudBusy,
+    }, 'Restore from cloud'),
+  ]);
+}
+
 function renderTransfer() {
   document.title = 'Backup & transfer · Lift Log';
   const box = h('textarea', {
@@ -802,8 +1026,10 @@ function renderTransfer() {
     h('p', {}, 'Copy in Brave, then open the home-screen icon and paste. Import adds logs. It never replaces them.'),
     h('p', { 'data-testid': 'log-count' }, logLine()),
     errorBlock(),
+    state.restoreNotice ? h('p', { class: 'alert', role: 'status', 'data-testid': 'restore-notice' }, state.restoreNotice) : null,
     state.transferSummary ? h('p', { class: 'alert', role: 'status', 'data-testid': 'transfer-summary' }, state.transferSummary) : null,
     state.transferNote ? h('p', { class: 'muted', 'data-testid': 'transfer-note' }, state.transferNote) : null,
+    cloudBackupSection(),
     h('button', { class: 'btn primary wide', type: 'button', 'data-action': 'copy-backup' }, 'Copy backup'),
     h('button', { class: 'btn wide', type: 'button', 'data-action': 'paste-backup' }, 'Paste backup'),
     state.showTransferBox ? h('label', { class: 'field-label' }, ['Paste backup text', box]) : null,
@@ -869,7 +1095,7 @@ function renderSettings() {
         h('button', { class: 'btn wide', type: 'button', 'data-action': 'paste-program' }, 'Load pasted JSON'),
       ]),
     ]),
-    h('p', { class: 'small muted' }, 'Lift Log does not create an account or send analytics. The program and logs stay on this phone, including offline.'),
+    h('p', { class: 'small muted' }, 'Lift Log does not create an account or send analytics. Cloud backup uses your private GitHub copy when it is configured.'),
     tabbar('settings'),
   ]);
 }
@@ -1054,6 +1280,7 @@ function onSetEdit(input, value) {
     );
   }
   remember();
+  maybeSyncCompletedEdit(entry);
 }
 
 function weightForPlates(entry, programmed, performed) {
@@ -1245,12 +1472,14 @@ app.addEventListener('input', (event) => {
     if (!entry) return;
     model.setDayNote(state.logs, entry, target.value);
     remember();
+    maybeSyncCompletedEdit(entry);
   }
   if (target.dataset.field === 'exercise-note') {
     const entry = entryFrom(target);
     if (!entry) return;
     model.setExerciseNote(state.logs, entry, target.dataset.name, target.value);
     remember();
+    maybeSyncCompletedEdit(entry);
   }
 });
 
@@ -1287,6 +1516,7 @@ app.addEventListener('change', async (event) => {
     if (!entry) return;
     model.setSessionDate(state.logs, entry, target.value);
     remember();
+    maybeSyncCompletedEdit(entry);
     render();
   }
 });
@@ -1335,11 +1565,12 @@ app.addEventListener('click', async (event) => {
     render();
     return;
   }
-  if (name === 'add-pause') {
+    if (name === 'add-pause') {
     const entry = entryFrom(action);
     if (!entry) return;
     model.addPauseBox(state.logs, entry, action.dataset.name, Number(action.dataset.index));
     remember();
+    maybeSyncCompletedEdit(entry);
     render();
     return;
   }
@@ -1350,6 +1581,7 @@ app.addEventListener('click', async (event) => {
     if (name === 'add-set') model.addEmptySet(state.logs, entry, action.dataset.name, prescribed);
     else model.removeLastExtraSet(state.logs, entry, action.dataset.name, prescribed);
     remember();
+    maybeSyncCompletedEdit(entry);
     render();
     return;
   }
@@ -1374,6 +1606,7 @@ app.addEventListener('click', async (event) => {
     }
     model.setSetDone(state.logs, entry, exercise.name, index, done);
     remember();
+    maybeSyncCompletedEdit(entry);
     render();
     return;
   }
@@ -1386,6 +1619,7 @@ app.addEventListener('click', async (event) => {
       model.setPerformedName(state.logs, entry, action.dataset.name, action.dataset.performed);
     }
     remember();
+    maybeSyncCompletedEdit(entry);
     render();
     return;
   }
@@ -1393,9 +1627,12 @@ app.addEventListener('click', async (event) => {
     const entry = entryFrom(action);
     if (!entry) return;
     const session = state.logs.sessions[model.sessionId(entry)];
-    model.setCompleted(state.logs, entry, !session?.completed);
+    const completing = !session?.completed;
+    model.setCompleted(state.logs, entry, completing);
     remember();
     render();
+    if (completing) runCloudSync({ entry, toast: true });
+    else scheduleCloudSync(entry);
     return;
   }
   if (name === 'history') {
@@ -1433,6 +1670,7 @@ app.addEventListener('click', async (event) => {
     if (entry) {
       model.setPerformedName(state.logs, entry, action.dataset.name, action.dataset.choice);
       remember();
+      maybeSyncCompletedEdit(entry);
     }
     state.sheet = null;
     render();
@@ -1471,6 +1709,26 @@ app.addEventListener('click', async (event) => {
   }
   if (name === 'export-json') {
     download(`lift-log-backup-${model.isoDate()}.json`, JSON.stringify(exportPayload(), null, 2), 'application/json');
+    return;
+  }
+  if (name === 'backup-now') {
+    await runCloudSync({ toast: true, manual: true });
+    return;
+  }
+  if (name === 'restore-cloud') {
+    const result = await restoreFromCloud();
+    if (result.restored) {
+      state.syncNotice = state.restoreNotice;
+      const next = model.nextUp(entries(), state.logs);
+      if (state.program && next) go(`/day/${next.week}/${next.day}`);
+      else render();
+    } else if (result.merged) {
+      state.syncNotice = 'Merged newer sessions from cloud backup';
+      render();
+    } else {
+      state.syncNotice = cloudConfigured() ? 'No cloud sessions to restore' : 'Cloud backup is not configured';
+      render();
+    }
   }
 });
 
@@ -1580,6 +1838,7 @@ async function pasteBackup() {
 
 async function boot() {
   bootedAt = Date.now();
+  try { navigator.storage?.persist?.(); } catch { /* best-effort on iOS */ }
   loadStored();
   watchUpdates();
   const parsed = model.parseHash(location.hash);
@@ -1591,6 +1850,13 @@ async function boot() {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
   if (parsed.key) await unlock(parsed.key);
+  await loadSyncConfig();
+  if (cloudConfigured() && navigator.onLine) {
+    const localEmpty = model.sessionCount(state.logs) === 0;
+    await restoreFromCloud({ silent: !localEmpty });
+    if (localEmpty && restoredFromCloud && state.restoreNotice) showToast(state.restoreNotice);
+  }
+  retryPendingSync();
   state.ready = true;
   document.documentElement.dataset.standalone = isStandalone() ? 'true' : 'false';
   const route = model.parseHash(location.hash);
@@ -1599,7 +1865,10 @@ async function boot() {
   }
   let dismissed = false;
   try { dismissed = localStorage.getItem(TRANSFER_DISMISS_KEY) === '1'; } catch { dismissed = true; }
-  const offerTransfer = isStandalone() && model.sessionCount(state.logs) === 0 && !dismissed;
+  const offerTransfer = isStandalone()
+    && model.sessionCount(state.logs) === 0
+    && !dismissed
+    && !restoredFromCloud;
   if (offerTransfer && (route.route === '/' || route.route.startsWith('/day/'))) {
     if (replaceHash('/transfer')) return;
   }
@@ -1609,6 +1878,16 @@ async function boot() {
     if (replaceHash('/program')) return;
   }
   render();
+  if (state.restoreNotice) showToast(state.restoreNotice);
 }
+
+window.addEventListener('online', () => {
+  retryPendingSync();
+  if (state.ready && currentRoute().name === 'transfer') render();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') retryPendingSync();
+});
 
 boot();

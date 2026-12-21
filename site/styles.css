@@ -123,6 +123,30 @@ button, .btn, .day-link, .tab, .step, .set-done, .nav-back {
 }
 #update-banner[hidden] { display: none; }
 
+.sync-toast {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  top: calc(12px + env(safe-area-inset-top));
+  z-index: 35;
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+  text-align: center;
+  font-weight: 600;
+}
+.sync-toast[hidden] { display: none; }
+body.toast-open .screen {
+  padding-top: calc(56px + env(safe-area-inset-top));
+}
+
+.btn:disabled {
+  opacity: 0.45;
+}
+
 .screen-title {
   margin: 0 0 8px;
   font-size: 2rem;

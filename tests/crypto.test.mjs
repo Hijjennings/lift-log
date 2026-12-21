@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { decryptProgram } from '../site/crypto.js';
+import { decryptEnvelope, decryptProgram, encryptEnvelope } from '../site/crypto.js';
 import { encryptProgram } from './encrypt.mjs';
 
 const sample = JSON.parse(readFileSync(new URL('./fixtures/sample-program.json', import.meta.url), 'utf8'));
@@ -14,6 +14,13 @@ test('a fixture program round-trips through AES-256-GCM', async () => {
   const program = await decryptProgram(enc, key);
   assert.equal(program.days.length, sample.days.length);
   assert.equal(program.days[0].exercises[0].name, 'Sample Exercise A');
+});
+
+test('encryptEnvelope round-trips arbitrary JSON with the program key', async () => {
+  const { key } = await encryptProgram(sample);
+  const envelope = await encryptEnvelope({ provider: 'github-repo', path: 'backup.json' }, key);
+  const decoded = await decryptEnvelope(envelope, key);
+  assert.equal(decoded.path, 'backup.json');
 });
 
 test('a bad key fails without throwing a stack into the result', async () => {
