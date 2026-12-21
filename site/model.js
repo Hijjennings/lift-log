@@ -258,6 +258,12 @@ export function ensureSession(logs, entry) {
   return logs.sessions[id];
 }
 
+/** Extra field used by cloud merge. Older sessions without it still load. */
+export function stampSession(session, now = Date.now()) {
+  if (session && typeof session === 'object') session.updatedAt = now;
+  return session;
+}
+
 export function isoDate(date = new Date()) {
   const pad = (value) => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
@@ -349,6 +355,7 @@ export function setLoggedSet(logs, entry, exerciseName, setIndex, field, value, 
   if (field === 'reps') exercise.sets[setIndex].reps = raw;
   if (field === 'rpe') exercise.sets[setIndex].rpe = raw;
   touchLogged(session, now);
+  stampSession(session, now);
   return session;
 }
 
@@ -380,6 +387,7 @@ export function setLoggedPart(logs, entry, exerciseName, setIndex, part, partInd
     } else if (field === 'reps') set[key][index].reps = raw;
   }
   touchLogged(session, now);
+  stampSession(session, now);
   return session;
 }
 
@@ -390,6 +398,7 @@ export function addPauseBox(logs, entry, exerciseName, setIndex) {
   if (!Array.isArray(set.pauses)) set.pauses = [];
   while (set.pauses.length < next) set.pauses.push('');
   touchLogged(session, Date.now());
+  stampSession(session);
   return set.pauses.length;
 }
 
@@ -415,18 +424,23 @@ export function addEmptySet(logs, entry, exerciseName, prescribed) {
   const exercise = session.exercises[key];
   const visible = Math.max(prescribed, exercise.sets.length);
   while (exercise.sets.length < visible + 1) exercise.sets.push({ weight: '', reps: '' });
+  stampSession(session);
   return exercise.sets.length;
 }
 
 export function removeLastExtraSet(logs, entry, exerciseName, prescribed) {
   const exercise = logs.sessions?.[sessionId(entry)]?.exercises?.[normalizeName(exerciseName)];
   if (!exercise) return;
-  if (exercise.sets.length > prescribed) exercise.sets.pop();
+  if (exercise.sets.length > prescribed) {
+    exercise.sets.pop();
+    stampSession(logs.sessions[sessionId(entry)]);
+  }
 }
 
 export function setSessionDate(logs, entry, iso) {
   const session = ensureSession(logs, entry);
   session.date = iso || null;
+  stampSession(session);
   return session;
 }
 
@@ -434,6 +448,7 @@ export function setCompleted(logs, entry, completed, now = Date.now()) {
   const session = ensureSession(logs, entry);
   session.completed = Boolean(completed);
   if (session.completed && !session.date) session.date = isoDate(new Date(now));
+  stampSession(session, now);
   return session;
 }
 
@@ -843,12 +858,14 @@ export function setPerformedName(logs, entry, programmedName, performedName) {
   }
   session.exercises[key].programmed = displayName(programmedName);
   session.exercises[key].name = displayName(performedName || programmedName);
+  stampSession(session);
   return session;
 }
 
 export function setDayNote(logs, entry, note) {
   const session = ensureSession(logs, entry);
   session.note = String(note ?? '').slice(0, 2000);
+  stampSession(session);
   return session;
 }
 
@@ -858,6 +875,7 @@ export function setExerciseNote(logs, entry, exerciseName, note) {
   if (!key) return session;
   if (!session.exercises[key]) session.exercises[key] = { name: displayName(exerciseName), sets: [] };
   session.exercises[key].note = String(note ?? '').slice(0, 2000);
+  stampSession(session);
   return session;
 }
 
@@ -870,6 +888,7 @@ export function setSetDone(logs, entry, exerciseName, setIndex, done, now = Date
   while (exercise.sets.length <= setIndex) exercise.sets.push({ weight: '', reps: '' });
   exercise.sets[setIndex].done = Boolean(done);
   if (done) touchLogged(session, now);
+  stampSession(session, now);
   return session;
 }
 

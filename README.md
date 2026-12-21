@@ -14,6 +14,8 @@ Workouts follow program order. Rest days are optional. Log any day whenever you 
 
 Logs that already live in Brave do not move themselves onto a Home Screen icon. In Brave, reload the tab once after this update, open Settings → Backup & transfer, and tap Copy backup. Then open the home-screen icon, which starts on Backup & transfer when it has no logs, and tap Paste backup. If paste is blocked, long-press the box and paste. Download backup still saves a JSON file, and Restore backup merges that file in. Imports never replace existing logs.
 
+When `site/sync.enc.json` is present, finishing a workout day also copies the log to a Secret GitHub Gist. The backup file is AES-256-GCM ciphertext unlocked by the same personal link (`#k=`). If iOS later clears storage, opening the Home Screen icon restores the sessions with no extra taps. Settings → Backup & transfer still has Copy, Paste, Download, and Restore, plus Cloud Backup status, Back up now, and Restore from cloud. A private GitHub repo remains available as a second backend.
+
 Settings has export (CSV and a JSON backup), restore, and units. Settings → Advanced can still load a program file. That picker is not on the first screen.
 
 CSV columns: `date, week, day, workout, exercise, set, weight, reps, completed_day`.
@@ -21,6 +23,26 @@ CSV columns: `date, week, day, workout, exercise, set, weight, reps, completed_d
 ## Privacy
 
 Do not commit a real `program.json`, excerpts, or screenshots that show real exercise names. `uploads/` and `program.json` are gitignored. `site/program.enc.json` is AES-256-GCM ciphertext (`{v, alg, iv, ct}`, no AAD). The only plaintext program in the repo is `tests/fixtures/sample-program.json`, and every exercise in it is named Sample Exercise.
+
+Do not commit `program.key`, a plaintext sync config, a GitHub token, or a real `site/sync.enc.json`. Encrypt the sync config on a computer:
+
+```bash
+node scripts/encrypt-sync-config.mjs --key-file program.key --in sync.json --out site/sync.enc.json
+```
+
+The default `sync.json` is a Secret Gist:
+
+```json
+{
+  "provider": "github-gist",
+  "gistId": "…",
+  "filename": "lift-log-backup.enc.json",
+  "token": "…",
+  "encryptBackup": true
+}
+```
+
+Use a classic GitHub token with only the `gist` scope. `encryptBackup` defaults to `true`, so the gist holds ciphertext even though a secret gist is unlisted. A private repo config is `{ "provider": "github-repo", "owner", "repo", "path", "branch", "token", "encryptBackup" }`; that backend stores readable JSON unless `encryptBackup` is `true`. The phone never asks for the token. If `sync.enc.json` is missing, Lift Log stays local-only.
 
 ## program.json
 

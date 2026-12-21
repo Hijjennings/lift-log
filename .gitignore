@@ -8,5 +8,10 @@ program.json
 program_*.json
 program.dec.json
 decrypted.json
+program.key
+*.key
+sync.json
+sync.enc.json
+site/sync.enc.json
 *.local.json
 .DS_Store
